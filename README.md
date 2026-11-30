@@ -31,6 +31,7 @@ Then add the `dbscSession` table (see [Schema](#schema)).
 - It has not been tested against real Chrome. See [Limits](#limits).
 
 The threats it covers, and the ones it doesn't, are mapped in [docs/threat-model.md](docs/threat-model.md).
+Report a vulnerability privately, as described in [SECURITY.md](SECURITY.md).
 
 ## How it works
 
