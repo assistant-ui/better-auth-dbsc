@@ -1,0 +1,29 @@
+version: 2
+updates:
+  # The workflows pin every action to a commit SHA, so new versions only arrive this way.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    # A week's wait keeps a freshly published, compromised version out. Security
+    # updates are not delayed.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      dev:
+        dependency-type: development
