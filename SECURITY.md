@@ -8,7 +8,7 @@ Use [GitHub's private vulnerability reporting](https://github.com/assistant-ui/b
 
 A useful report names the version, the Better Auth version and plugins in use, and the request or sequence of requests that gets through. A failing test against `test/plugin.test.ts` is the fastest way to show it.
 
-Fixes ship as a patch release with a GitHub security advisory that credits the reporter, unless you'd rather not be named.
+Fixes ship in the next release with a GitHub security advisory that credits the reporter, unless you'd rather not be named.
 
 ## Supported versions
 
