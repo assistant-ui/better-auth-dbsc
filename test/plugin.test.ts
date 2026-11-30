@@ -10,6 +10,7 @@ import {
   dbsc,
   DBSC_ERROR_CODES,
   resolveDbscOptions,
+  type DbscEvent,
   type DbscOptions,
   type DbscStoreAdapter,
 } from "../src/index.ts";
@@ -1169,6 +1170,81 @@ describe("onEvent", () => {
     });
     const { register } = await signUpAndBind(auth);
     expect(register.status).toBe(200);
+  });
+
+  it("passes the request that caused each event, for an audit log", async () => {
+    const seen: { type: string; path?: string; userAgent?: string | null }[] = [];
+    const { auth } = await createTestAuth({
+      onEvent: (event, ctx) =>
+        void seen.push({
+          type: event.type,
+          path: ctx?.path,
+          userAgent: ctx?.headers?.get("user-agent"),
+        }),
+    });
+    const { browser } = await signUpAndBind(auth);
+    const thief = new Browser(auth);
+    thief.cookies.set(SESSION_COOKIE, browser.cookies.get(SESSION_COOKIE)!);
+    await thief.fetch("/get-session", { headers: { "user-agent": "curl/8.7.1" } });
+
+    expect(seen).toEqual([
+      { type: "registered", path: "/dbsc/register", userAgent: null },
+      { type: "credential_missing", path: "/get-session", userAgent: "curl/8.7.1" },
+    ]);
+  });
+
+  it("reports released when a bound session ends, and nothing for a plain one", async () => {
+    const events: { event: DbscEvent; path: string | undefined }[] = [];
+    const { auth } = await createTestAuth({
+      onEvent: (event, ctx) => void events.push({ event, path: ctx?.path }),
+    });
+    const released = () => events.filter(({ event }) => event.type === "released");
+
+    const signedOut = await signUpAndBind(auth);
+    const signedOutSession = await signedOut.browser.getSession();
+    await signedOut.browser.post("/sign-out", {});
+    expect(released()).toEqual([
+      {
+        event: {
+          type: "released",
+          sessionId: signedOutSession!.session.id,
+          userId: signedOutSession!.user.id,
+        },
+        path: "/sign-out",
+      },
+    ]);
+
+    const revoked = await signUpAndBind(auth);
+    const revokedSession = await revoked.browser.getSession();
+    await revoked.browser.post("/revoke-sessions", {});
+    expect(released().at(-1)).toEqual({
+      event: {
+        type: "released",
+        sessionId: revokedSession!.session.id,
+        userId: revokedSession!.user.id,
+      },
+      path: "/revoke-sessions",
+    });
+
+    const plain = new Browser(auth);
+    await plain.signUp();
+    await plain.post("/sign-out", {});
+    expect(released()).toHaveLength(2);
+  });
+
+  it("reports released with a null ctx when a session ends outside a request", async () => {
+    const events: { event: DbscEvent; ctx: unknown }[] = [];
+    const { auth } = await createTestAuth({
+      onEvent: (event, ctx) => void events.push({ event, ctx }),
+    });
+    const { browser } = await signUpAndBind(auth);
+    const session = await browser.getSession();
+    const context = await auth.$context;
+    await context.internalAdapter.deleteSession(session!.session.token as string);
+    expect(events.at(-1)).toEqual({
+      event: { type: "released", sessionId: session!.session.id, userId: session!.user.id },
+      ctx: null,
+    });
   });
 });
 

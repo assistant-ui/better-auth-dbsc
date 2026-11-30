@@ -228,17 +228,27 @@ if (response.state === "challenge") {
 
 ```ts
 dbsc({
-  onEvent(event) {
+  onEvent(event, ctx) {
     if (event.type === "proof_rejected") revokeUserSessions(event.userId);
     metrics.increment(`dbsc.${event.type}`);
+    auditLog.write({
+      ...event,
+      // Your proxy's client-IP header: Better Auth doesn't export the one it uses.
+      ipAddress: ctx?.headers?.get("x-forwarded-for") ?? null,
+      userAgent: ctx?.headers?.get("user-agent") ?? null,
+      path: ctx?.path ?? null,
+    });
   },
   shouldRegister: (ctx) => !ctx.context.newSession?.user.email.endsWith("@bots.example.com"),
 });
 ```
 
+The second argument is the request that caused the event, so an audit log can record where a theft signal came from. It's `null` only for `released` when Better Auth deletes a session outside a request. It holds the request's cookies, so copy fields from it and never log it whole.
+
 | `type` | When |
 |---|---|
 | `registered` | The request created a session binding. Concurrent retries with the same key share that binding and emit one event. |
+| `released` | A binding ended because Better Auth deleted its session: sign-out, revocation, a deleted user, or an expired session. The reverse of `registered`, so an audit log can show when a device stopped holding a session. |
 | `registration_refused` | With a `reason`: `invalid_challenge`, `invalid_proof`, `bound_to_other_key`, or `disabled`. |
 | `refreshed` | A bound cookie was renewed. |
 | `refresh_challenged` | With a `reason`: `missing_proof` (normal), `stale_challenge`, or `replayed`. |
