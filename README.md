@@ -80,7 +80,7 @@ Helpers that read cookies without calling Better Auth are outside this check. `g
 
 ### Hook order
 
-Better Auth runs your `hooks.before` first, then each plugin's before hooks in the order of `plugins`. The check runs in `dbsc()`'s before hook. Any hook can read the session, and a hook that runs before the check sees the session as the request carried it, copied cookie included. The endpoint is safe either way, because the check clears that session, but the hook has already acted on it.
+Better Auth runs your `hooks.before` first, then each plugin's before hooks in the order of `plugins`. The check runs in `dbsc()`'s before hook. Any hook can read the session, and a hook that runs before the check sees the session as the request carried it, copied cookie included. The endpoint is safe either way, because the check clears that session, but that hook has already seen it.
 
 - **Put `dbsc()` first in `plugins`.** Then no other plugin's hook runs before the check.
 - **If your `hooks.before` reads the session, call `enforce` first.** No plugin can run before `hooks.before`, so it runs the check itself:
