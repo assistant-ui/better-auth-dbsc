@@ -391,7 +391,9 @@ CI runs lint, format, typecheck, tests, the build and a check of the packed tarb
 
 ```sh
 git switch -c release/vX.Y.Z origin/main
-pnpm release                      # bumpp: bumps package.json, commits "chore: release vX.Y.Z"
+pnpm release                      # bumpp: asks for the version, bumps package.json, commits "chore: release vX.Y.Z"
+# or, without prompts:
+pnpm release --release X.Y.Z --yes
 git push -u origin HEAD && gh pr create --fill
 # once the pull request is squash-merged:
 git fetch origin && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
