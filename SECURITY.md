@@ -16,8 +16,8 @@ Only the latest release gets fixes. Upgrade before reporting if you can.
 
 | Version | Supported |
 |---|---|
-| 0.1.1 and later | Yes |
-| 0.1.0 and earlier | No. 0.1.1 fixes stored device-key validation on refresh and revoked sessions served from the cookie cache. |
+| 0.2.0 and later | Yes |
+| 0.1.1 and earlier | No. 0.2.0 fixes a bound session read by another hook before `dbsc()`'s check took effect, which let a copied cookie act as the owner. 0.1.0 and earlier also miss 0.1.1's fixes for stored device-key validation on refresh and revoked sessions served from the cookie cache. |
 
 ## What counts
 
