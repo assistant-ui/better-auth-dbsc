@@ -553,6 +553,14 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    *   with 401 unless the bound cookie proves every bound session in it and the bearer
    *   token and the session cookie, where they name a session, name that same one.
    * - Without one, every cookie naming an unproven bound session is dropped.
+   * - A session already read in this request, which Better Auth caches on
+   *   `ctx.context.session` and answers later reads from, gets the same check. One that
+   *   fails is cleared, so the endpoint reads the gated request again.
+   *
+   * Drops apply to `ctx.headers` at once, because Better Auth applies the changes a hook
+   * returns only after every before hook has run, and the hooks in between read the request
+   * as it arrived. Every later hook parses the cookies anew, so `dbsc()`'s own hook, run
+   * after `enforce`, finds nothing left to drop or report.
    *
    * Returns the cookies to drop and the sessions an endpoint may act as.
    */
@@ -626,6 +634,33 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       ctx.context.options.session?.cookieCache?.enabled === true &&
       ((cookieToken !== null && cookieState.kind === "none") ||
         (bearerToken !== null && bearerState.kind === "none"));
+
+    // A token-less cached session can't be checked, so it fails. A server-side miss on the
+    // session cookie overrules the cookie cache that session may have come from.
+    const cached: unknown = ctx.context.session?.session?.token;
+    if (ctx.context.session) {
+      const state = typeof cached === "string" && cached ? await stateOf(cached) : null;
+      if (
+        !state ||
+        state.kind === "unproven" ||
+        (state.kind === "none" && cached === cookieToken)
+      ) {
+        ctx.context.session = null;
+      }
+    }
+
+    // The endpoint gets the query flag. Hooks after this one read the cookies, so the cookie
+    // cache goes from the request too.
+    const stale = new Set(drop);
+    if (disableCookieCache) {
+      const cacheCookie = ctx.context.authCookies.sessionData.name;
+      for (const name of cookieNames(ctx.headers)) {
+        if (name === cacheCookie || name.startsWith(`${cacheCookie}.`)) stale.add(name);
+      }
+    }
+    if (stale.size > 0 && ctx.headers instanceof Headers) {
+      ctx.headers.set("cookie", withoutCookies(ctx.headers, stale).get("cookie") ?? "");
+    }
     return {
       drop,
       disableCookieCache,
@@ -1253,7 +1288,34 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     $ERROR_CODES: DBSC_ERROR_CODES,
 
     options: options as NoInfer<O>,
-  } satisfies BetterAuthPlugin;
+
+    /**
+     * Runs the session check of `dbsc()`'s before hook on this request now. Better Auth runs
+     * `hooks.before` ahead of every plugin hook, so call it first there when your hook
+     * reads the session:
+     *
+     * ```ts
+     * const dbscPlugin = dbsc();
+     * betterAuth({
+     *   plugins: [dbscPlugin],
+     *   hooks: {
+     *     before: createAuthMiddleware(async (ctx) => {
+     *       await dbscPlugin.enforce(ctx);
+     *       const session = await getSessionFromCtx(ctx); // null for a copied cookie
+     *     }),
+     *   },
+     * });
+     * ```
+     *
+     * It drops what the hook would drop and throws the hook's `401` for a bearer request,
+     * and does nothing where the hook does nothing (`enabled`, `enforcement`). The hook
+     * still runs afterwards, finds the request already checked, and adds `freshProof`.
+     */
+    async enforce(ctx: HookContext): Promise<void> {
+      if (!enforced(ctx.path) || !(await config.enabled())) return;
+      await gate(ctx);
+    },
+  } satisfies BetterAuthPlugin & { enforce(ctx: HookContext): Promise<void> };
 };
 
 function ids(session: Session) {

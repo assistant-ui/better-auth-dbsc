@@ -1,5 +1,11 @@
-import type { BetterAuthPlugin } from "better-auth";
-import { createAuthEndpoint, dispatchAuthEndpoint, sessionMiddleware } from "better-auth/api";
+import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
+import {
+  createAuthEndpoint,
+  createAuthMiddleware,
+  dispatchAuthEndpoint,
+  getSessionFromCtx,
+  sessionMiddleware,
+} from "better-auth/api";
 import { admin, bearer, jwt, multiSession, openAPI } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
@@ -21,6 +27,7 @@ import {
   createTestAuth,
   Device,
   ORIGIN,
+  type DbscPlugin,
   refreshLikeChrome,
   signUpAndBind,
   FRESH_PROOF_COOKIE,
@@ -800,6 +807,216 @@ for (const dbscLast of [false, true]) {
     });
   });
 }
+
+const readsSession = createAuthMiddleware(async (ctx) => {
+  await getSessionFromCtx(ctx);
+});
+const readsSessionPlugin = {
+  id: "reads-session",
+  hooks: { before: [{ matcher: () => true, handler: readsSession }] },
+} satisfies BetterAuthPlugin;
+
+// Better Auth caches the first session read in a request on `ctx.context.session`, and
+// `sessionMiddleware` answers from that cache. It runs `hooks.before` first, then plugin
+// hooks in array order, and applies the request changes a hook returns only after all of
+// them have run. So a session can be read before dbsc() checks it, or after dbsc() but
+// from the request as it arrived.
+const readers = [
+  [
+    "in hooks.before",
+    (pluginOptions: DbscOptions = {}, extra: Partial<BetterAuthOptions> = {}) =>
+      createTestAuth(pluginOptions, { ...extra, hooks: { before: readsSession } }),
+  ],
+  [
+    "in a plugin before dbsc()",
+    (pluginOptions: DbscOptions = {}, extra: Partial<BetterAuthOptions> = {}) =>
+      createTestAuth(
+        pluginOptions,
+        { ...extra, plugins: [readsSessionPlugin, ...(extra.plugins ?? [])] },
+        { dbscLast: true },
+      ),
+  ],
+  [
+    "in a plugin after dbsc()",
+    (pluginOptions: DbscOptions = {}, extra: Partial<BetterAuthOptions> = {}) =>
+      createTestAuth(pluginOptions, {
+        ...extra,
+        plugins: [readsSessionPlugin, ...(extra.plugins ?? [])],
+      }),
+  ],
+] as const;
+
+for (const [where, withReader] of readers) {
+  describe(`a session read ${where}`, () => {
+    it("does not let a copied cookie act as the owner", async () => {
+      const { auth } = await withReader();
+      const { browser: owner } = await signUpAndBind(auth);
+      const thief = new Browser(auth);
+      thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+      expect((await thief.fetch("/list-sessions")).status).toBe(401);
+      expect((await thief.post("/update-user", { name: "thief was here" })).status).toBe(401);
+      expect((await owner.getSession())?.user.name).toBe("Test User");
+    });
+
+    it("does not let a copied cookie act as the owner through auth.api", async () => {
+      const { auth } = await withReader();
+      const { browser: owner } = await signUpAndBind(auth);
+      const cookie = `${SESSION_COOKIE}=${owner.cookies.get(SESSION_COOKIE)}`;
+      const headers = new Headers({ cookie });
+
+      expect((await auth.api.listSessions({ headers, asResponse: true })).status).toBe(401);
+      const body = { name: "thief was here" };
+      expect((await auth.api.updateUser({ headers, body, asResponse: true })).status).toBe(401);
+      expect((await owner.getSession())?.user.name).toBe("Test User");
+    });
+
+    it("keeps the bound browser working", async () => {
+      const { auth } = await withReader();
+      const { browser } = await signUpAndBind(auth);
+      const headers = new Headers({ cookie: browser.cookieHeader });
+
+      expect((await auth.api.listSessions({ headers, asResponse: true })).status).toBe(200);
+      expect((await browser.fetch("/list-sessions")).status).toBe(200);
+      expect((await browser.post("/update-user", { name: "Owner" })).status).toBe(200);
+      expect((await browser.getSession())?.user.name).toBe("Owner");
+    });
+
+    it("keeps plain sessions working", async () => {
+      const { auth } = await withReader();
+      const plain = new Browser(auth);
+      await plain.signUp();
+      const headers = new Headers({ cookie: plain.cookieHeader });
+
+      expect((await auth.api.listSessions({ headers, asResponse: true })).status).toBe(200);
+      expect((await plain.fetch("/list-sessions")).status).toBe(200);
+      expect((await plain.post("/update-user", { name: "Plain" })).status).toBe(200);
+      expect((await plain.getSession())?.user.name).toBe("Plain");
+    });
+
+    it("refuses a bound session carried by a bearer token", async () => {
+      const { auth } = await withReader({}, { plugins: [bearer()] });
+      const { browser: owner } = await signUpAndBind(auth);
+      const headers = { authorization: `Bearer ${tokenOf(owner)}` };
+      const thief = new Browser(auth);
+
+      expect((await thief.fetch("/list-sessions", { headers })).status).toBe(401);
+      // With the copied cookie too, the session read first is the one the bearer token names.
+      thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+      expect((await thief.fetch("/list-sessions", { headers })).status).toBe(401);
+      // A before hook's refusal is thrown from auth.api even with `asResponse`.
+      const apiHeaders = new Headers({ ...headers, cookie: thief.cookieHeader });
+      await expect(auth.api.listSessions({ headers: apiHeaders })).rejects.toMatchObject({
+        statusCode: 401,
+      });
+      // The bound browser can still send its own session as a bearer token.
+      expect((await owner.fetch("/list-sessions", { headers })).status).toBe(200);
+    });
+
+    it("reports a copied cookie once per request", async () => {
+      const events: DbscEvent[] = [];
+      const { auth } = await withReader({ onEvent: (event) => void events.push(event) });
+      const { browser: owner } = await signUpAndBind(auth);
+      const thief = new Browser(auth);
+      thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+      await thief.fetch("/list-sessions");
+      await auth.api.listSessions({
+        headers: new Headers({ cookie: thief.cookieHeader }),
+        asResponse: true,
+      });
+      expect(events.filter(({ type }) => type === "credential_missing")).toHaveLength(2);
+    });
+
+    it("observes server-side revocation while the session cookie cache is warm", async () => {
+      const { auth } = await withReader({}, { session: { cookieCache: { enabled: true } } });
+      const { browser } = await signUpAndBind(auth);
+      const session = await browser.getSession();
+      expect([...browser.cookies.keys()].some((name) => name.endsWith("session_data"))).toBe(true);
+      const { internalAdapter } = await auth.$context;
+      await internalAdapter.deleteSession(String(session!.session.token));
+
+      const headers = new Headers({ cookie: browser.cookieHeader });
+      expect((await auth.api.listSessions({ headers, asResponse: true })).status).toBe(401);
+      expect((await browser.fetch("/list-sessions")).status).toBe(401);
+    });
+  });
+}
+
+describe("enforce", () => {
+  /** `hooks.before` that runs the check first, then reads the session the way app code does. */
+  const checkFirst =
+    (seen: (string | null)[]) =>
+    (plugin: DbscPlugin): Partial<BetterAuthOptions> => ({
+      hooks: {
+        before: createAuthMiddleware(async (ctx) => {
+          await plugin.enforce(ctx);
+          seen.push((await getSessionFromCtx(ctx))?.session.id ?? null);
+        }),
+      },
+    });
+
+  it("lets hooks.before check the request before it reads the session", async () => {
+    const seen: (string | null)[] = [];
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { onEvent: (event) => void events.push(event) },
+      checkFirst(seen),
+    );
+    const { browser: owner } = await signUpAndBind(auth);
+    const ownerSession = (await owner.getSession())!;
+    const thief = new Browser(auth);
+    thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+    seen.length = 0;
+    expect((await thief.fetch("/list-sessions")).status).toBe(401);
+    const headers = new Headers({ cookie: thief.cookieHeader });
+    expect((await auth.api.listSessions({ headers, asResponse: true })).status).toBe(401);
+    expect(seen).toEqual([null, null]);
+    // One event per request, though the check ran in hooks.before and again in dbsc()'s hook.
+    const missing = {
+      type: "credential_missing",
+      sessionId: ownerSession.session.id,
+      userId: ownerSession.user.id,
+      via: "cookie",
+    };
+    expect(events.filter(({ type }) => type === "credential_missing")).toEqual([missing, missing]);
+
+    seen.length = 0;
+    expect((await owner.fetch("/list-sessions")).status).toBe(200);
+    expect(seen).toEqual([ownerSession.session.id]);
+  });
+
+  it("refuses a bound session sent as a bearer token before hooks.before goes on", async () => {
+    const seen: (string | null)[] = [];
+    const { auth } = await createTestAuth({}, (plugin) => ({
+      ...checkFirst(seen)(plugin),
+      plugins: [bearer()],
+    }));
+    const { browser: owner } = await signUpAndBind(auth);
+    seen.length = 0;
+    const headers = { authorization: `Bearer ${tokenOf(owner)}` };
+    expect((await new Browser(auth).fetch("/list-sessions", { headers })).status).toBe(401);
+    expect(seen).toEqual([]);
+  });
+
+  it("checks only where dbsc() checks", async () => {
+    const seen: (string | null)[] = [];
+    const { auth } = await createTestAuth(
+      { enforcement: { exclude: ["/list-sessions"] } },
+      checkFirst(seen),
+    );
+    const { browser: owner } = await signUpAndBind(auth);
+    const ownerSession = (await owner.getSession())!;
+    const thief = new Browser(auth);
+    thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+    seen.length = 0;
+    expect((await thief.fetch("/list-sessions")).status).toBe(200);
+    expect((await thief.fetch("/get-session")).status).toBe(200);
+    expect(seen).toEqual([ownerSession.session.id, null]);
+  });
+});
 
 describe("enabled", () => {
   it("does nothing while off, and enforces again once back on", async () => {
