@@ -347,11 +347,17 @@ CI runs lint, format, typecheck, tests, the build and a check of the packed tarb
 
 ## Releasing
 
+`main` only takes pull requests, so a release is a pull request plus a tag:
+
 ```sh
-pnpm release     # bumpp: commits "chore: release vX.Y.Z", tags vX.Y.Z, pushes
+git switch -c release/vX.Y.Z origin/main
+pnpm release                      # bumpp: bumps package.json, commits "chore: release vX.Y.Z"
+git push -u origin HEAD && gh pr create --fill
+# once the pull request is squash-merged:
+git fetch origin && git tag vX.Y.Z origin/main && git push origin vX.Y.Z
 ```
 
-The tag runs the release workflow in the `npm-publish` environment, which waits for a required reviewer to approve and accepts only `v*` tags. It checks the tag against `package.json`, runs every check again, publishes to npm with provenance through trusted publishing (no npm token), and creates the GitHub release. A version already on npm (such as a first release published by hand) skips the publish and still gets its GitHub release. A prerelease such as `0.2.0-beta.1` publishes under the `next` dist-tag.
+The tag runs the release workflow in the `npm-publish` environment, which waits for a required reviewer other than whoever pushed the tag, and accepts only `v*` tags. Only maintainers can create `v*` tags, and nobody can move or delete one. It checks the tag against `package.json`, runs every check again, publishes to npm with provenance through trusted publishing (no npm token), and creates the GitHub release. A version already on npm (such as a first release published by hand) skips the publish and still gets its GitHub release. A prerelease such as `0.2.0-beta.1` publishes under the `next` dist-tag.
 
 npm's trusted publisher must name the environment: `npm trust github @assistant-ui/better-auth-dbsc --repo assistant-ui/better-auth-dbsc --file release.yml --env npm-publish --allow-publish`.
 
