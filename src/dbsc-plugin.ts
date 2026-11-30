@@ -78,6 +78,11 @@ export type DbscRefusalReason =
  */
 export type DbscEvent =
   | { type: "registered"; sessionId: string; userId: string }
+  /**
+   * A binding ended because Better Auth deleted its session: sign-out, revocation, a
+   * deleted user, or an expired session it came across. The reverse of `registered`.
+   */
+  | { type: "released"; sessionId: string; userId: string }
   | { type: "registration_refused"; sessionId: string; userId: string; reason: DbscRefusalReason }
   | { type: "refreshed"; sessionId: string; userId: string }
   | {
@@ -221,8 +226,13 @@ export interface DbscOptions {
    * Called for registrations, refreshes, refusals, and theft signals, like the Stripe
    * plugin's `onEvent`. Runs through Better Auth's background task handler when one is
    * configured; a throw is logged and never changes the response.
+   *
+   * `ctx` is the request that caused the event, for the IP address, user agent, and path
+   * an audit log needs. It is `null` only for `released` when Better Auth deletes the
+   * session outside a request. It holds the request's cookies, so log fields from it,
+   * never the whole object.
    */
-  onEvent?: (event: DbscEvent) => Awaitable<void>;
+  onEvent?: (event: DbscEvent, ctx: HookContext | null) => Awaitable<void>;
   /**
    * Decide whether a new session is offered DBSC. Runs only when a response issues a
    * session token the request did not carry; session refreshes never re-register.
@@ -472,11 +482,19 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   const config = resolveDbscOptions(options);
 
   /** Telemetry never changes a response: a throwing handler is logged, not rethrown. */
-  async function emit(ctx: HookContext, event: DbscEvent) {
+  async function emitFrom(context: AuthContext, ctx: HookContext | null, event: DbscEvent) {
     const handler = config.onEvent;
     if (!handler) return;
-    await ctx.context.runInBackgroundOrAwait(Promise.resolve().then(() => handler(event)));
+    await context.runInBackgroundOrAwait(Promise.resolve().then(() => handler(event, ctx)));
   }
+  const emit = (ctx: HookContext, event: DbscEvent) => emitFrom(ctx.context, ctx, event);
+
+  /**
+   * Sessions whose binding is being released, between Better Auth's `delete.before` and
+   * `delete.after` hooks, which receive the same row. The default table cascades the
+   * binding away with the session, so `after` can no longer tell whether there was one.
+   */
+  const releasing = new WeakSet<object>();
 
   /**
    * Requests that answered a `freshProof` path. An endpoint dispatched inside the same
@@ -807,8 +825,18 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           databaseHooks: {
             session: {
               delete: {
-                async after(session: { id: string }) {
+                async before(session: Session) {
+                  // Only worth a read when someone listens for `released`.
+                  if (!config.onEvent) return;
+                  if (await storeFor(ctx).find(session.id)) releasing.add(session);
+                },
+                async after(session: Session, endpoint) {
                   await storeFor(ctx).delete(session.id);
+                  if (!releasing.delete(session)) return;
+                  await emitFrom(ctx, endpoint ?? null, {
+                    type: "released",
+                    ...ids(session),
+                  });
                 },
               },
             },
