@@ -18,15 +18,22 @@ export class Clock {
   }
 }
 
+export type DbscPlugin = ReturnType<typeof dbsc>;
+
 /** A Better Auth instance on a fresh in-memory SQLite database, migrated for real. */
 export async function createTestAuth(
   pluginOptions: DbscOptions = {},
-  extra: Partial<BetterAuthOptions> = {},
+  /** Better Auth options, or a function of the installed `dbsc()` that returns them. */
+  extraOptions:
+    | Partial<BetterAuthOptions>
+    | ((plugin: DbscPlugin) => Partial<BetterAuthOptions>) = {},
   /** Install `dbsc()` after `extra.plugins` instead of before them. */
   { dbscLast = false }: { dbscLast?: boolean } = {},
 ) {
   const clock = new Clock();
   const database = new DatabaseSync(":memory:");
+  const plugin = dbsc({ now: clock.now, ...pluginOptions });
+  const extra = typeof extraOptions === "function" ? extraOptions(plugin) : extraOptions;
   const options = {
     baseURL: ORIGIN,
     secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
@@ -37,9 +44,7 @@ export async function createTestAuth(
     advanced: { disableOriginCheck: false },
     logger: { disabled: true },
     ...extra,
-    plugins: dbscLast
-      ? [...(extra.plugins ?? []), dbsc({ now: clock.now, ...pluginOptions })]
-      : [dbsc({ now: clock.now, ...pluginOptions }), ...(extra.plugins ?? [])],
+    plugins: dbscLast ? [...(extra.plugins ?? []), plugin] : [plugin, ...(extra.plugins ?? [])],
   } satisfies BetterAuthOptions;
   const { runMigrations } = await getMigrations(options);
   await runMigrations();

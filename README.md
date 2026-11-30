@@ -17,11 +17,11 @@ import { dbsc } from "@assistant-ui/better-auth-dbsc";
 export const auth = betterAuth({
   database,
   emailAndPassword: { enabled: true },
-  plugins: [dbsc()],
+  plugins: [dbsc()], // first, so no other plugin's hook sees a session before it
 });
 ```
 
-Then add the `dbscSession` table (see [Schema](#schema)).
+Then add the `dbscSession` table (see [Schema](#schema)). If your own `hooks.before` reads the session, see [Hook order](#hook-order).
 
 ## What it does not do
 
@@ -72,10 +72,39 @@ The check reads every session token in the request, not only the session cookie,
 - **`bearer()`** turns `Authorization: Bearer <token>` into the session cookie in its own hook. That hook may run after this one and rebuilds the cookie header from the original request, so dropping a cookie can't be relied on. The rule is: a request with `Authorization: Bearer` that carries any bound session, through the cookie, the bearer token, a `multiSession()` cookie or `admin_session`, gets `401 DBSC_CREDENTIAL_REQUIRED` unless the bound cookie proves every bound session in it and the session cookie and the bearer token name that one session (or no session). So the bound browser can still send its own session as a bearer token, a bearer token that isn't a session token (an OAuth access token) is left alone, and plain sessions over bearer work as before. A stolen token is refused however it is sent: as a bearer token, next to the copied cookie, or next to the thief's own session cookie.
 - **`multiSession()`** keeps a `<session cookie>_multi-<token>` cookie per signed-in account. A copied one is dropped like the session cookie, so it can't list, switch to, or revoke the owner's session. In a DBSC browser only one session at a time has a live bound cookie, so switching back to another bound account there means signing in to it again, and sign-out revokes only the sessions the request proves. The others expire as usual.
 - **`admin()`** keeps the admin's own session token in an `admin_session` cookie while they impersonate someone, and `/admin/stop-impersonating` swaps it back in. A copied one naming a bound session without its live bound cookie is dropped too, so it can't hand the admin's session or profile to whoever holds a copy of the impersonation session.
+- **A session already read in the request.** Better Auth keeps the first session read in a request on `ctx.context.session` and answers every later read from it, `sessionMiddleware` included. A hook that runs before the check can fill it from a copied cookie. The check treats that session like the others: if the bound cookie doesn't prove it, or the server no longer has it, it's cleared and the endpoint reads the checked request again. Cookies are dropped from the request at once, so hooks that run after the check never see them. See [Hook order](#hook-order).
 
 With enforcement enabled, a server-side session lookup that finds no live session takes precedence over Better Auth's session cookie cache. DBSC status and fresh-proof helpers accept bearer authentication through Better Auth's installed bearer plugin and honor its signature policy.
 
 Helpers that read cookies without calling Better Auth are outside this check. `getCookieCache()` decodes the `session.cookieCache` cookie on its own, so in middleware it answers a copied pair of cookies with the owner's session; `getSessionCookie()` only says a cookie is there. Treat both as hints for redirects, and authorize with `auth.api.getSession({ headers })`. The same goes for a third-party plugin that carries a session token somewhere this list doesn't name.
+
+### Hook order
+
+Better Auth runs your `hooks.before` first, then each plugin's before hooks in the order of `plugins`. The check runs in `dbsc()`'s before hook. Any hook can read the session, and a hook that runs before the check sees the session as the request carried it, copied cookie included. The endpoint is safe either way, because the check clears that session, but the hook has already acted on it.
+
+- **Put `dbsc()` first in `plugins`.** Then no other plugin's hook runs before the check.
+- **If your `hooks.before` reads the session, call `enforce` first.** No plugin can run before `hooks.before`, so it runs the check itself:
+
+```ts
+import { betterAuth } from "better-auth";
+import { createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
+import { dbsc } from "@assistant-ui/better-auth-dbsc";
+
+const dbscPlugin = dbsc();
+
+export const auth = betterAuth({
+  plugins: [dbscPlugin],
+  hooks: {
+    before: createAuthMiddleware(async (ctx) => {
+      await dbscPlugin.enforce(ctx);
+      const session = await getSessionFromCtx(ctx); // null for a copied cookie
+      // ...your own checks
+    }),
+  },
+});
+```
+
+`enforce(ctx)` runs the check of `dbsc()`'s hook on the request in hand. It drops the same cookies and throws the same `401 DBSC_CREDENTIAL_REQUIRED` for a bearer request, so let that error propagate. It does nothing where the hook does nothing: while `enabled` is off, with `enforcement.enabled: false`, and on `enforcement.exclude` paths. `dbsc()`'s own hook still runs later. It finds the request already checked, so nothing is dropped or reported twice, and it applies `freshProof`.
 
 ## Schema
 
@@ -377,6 +406,6 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 - **Not tested against real Chrome.** The wire format follows the W3C Editor's Draft (November 2026). Because Chrome builds have differed, the proof parser also accepts the key in the payload (`jwk` or `key`) and a string `iat`. Try it on Chrome 146+ on Windows before relying on it.
 - **Paths outside `freshProof` stay exposed for up to `boundCookieMaxAge`.** Someone who copies both cookies can use them until the bound cookie expires.
 - **DBSC requests skip Better Auth's origin check.** The browser's registration and refresh requests aren't guaranteed to carry `Origin`. On those two endpoints the CSRF defense is the signed proof over a server challenge, and refresh also requires the `Sec-Secure-Session-Id` header, which a page can't send cross-site without a preflight.
-- **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on. Each `multiSession()` or `admin_session` cookie adds two more.
+- **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on. Each `multiSession()` or `admin_session` cookie adds two more, and so does a session that an earlier hook cached from somewhere the request doesn't carry a session token, such as an API key.
 - **The `authorization` registration parameter isn't sent.** `verifyRegistrationProof` checks it when you pass one.
 - **Only the SQLite migration is checked in.** Postgres and MySQL come from the Better Auth CLI and haven't been tested here.
