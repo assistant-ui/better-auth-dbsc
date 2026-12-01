@@ -294,7 +294,7 @@ The second argument is the request that caused the event, so an audit log can re
 | `type` | When |
 |---|---|
 | `registered` | The request created a session binding. Concurrent retries with the same key share that binding and emit one event. |
-| `released` | A binding ended because Better Auth deleted its session: sign-out, revocation, a deleted user, or an expired session. The reverse of `registered`, so an audit log can show when a device stopped holding a session. |
+| `released` | A binding ended because Better Auth deleted its session: sign-out, revocation, a deleted user, or an expired session. The reverse of `registered`, so an audit log can show when a device stopped holding a session. Not reported for sessions a bulk delete removes past Better Auth's hook limit: see [Store](#store). |
 | `registration_refused` | With a `reason`: `invalid_challenge`, `invalid_proof`, `bound_to_other_key`, or `disabled`. |
 | `refreshed` | A bound cookie was renewed. |
 | `refresh_challenged` | With a `reason`: `missing_proof` (normal), `stale_challenge`, or `replayed`. |
@@ -343,7 +343,11 @@ interface DbscStore {
 }
 ```
 
-`delete` runs whenever Better Auth deletes a session: sign-out, `revoke-session(s)`, a deleted user, or an expired session it comes across. Better Auth leaves sessions that expire unseen in place, so prune bindings whose session is gone the way you prune sessions. Don't expire a binding on a fixed TTL: sessions roll forward, and a binding that lapses before its session turns it back into a plain session. If sessions live only in `secondaryStorage`, Better Auth runs no delete hooks, so pruning is all there is.
+`delete` runs from Better Auth's session delete hook: sign-out, `revoke-session(s)`, a deleted user, or an expired session it comes across. A bulk delete doesn't run it for every session. When one call deletes a user's sessions together (`revoke-sessions`, deleting the user, an admin ban, a password reset or change that revokes sessions), Better Auth runs the delete hooks only for the rows its `findMany` returns. That read stops at `advanced.database.defaultFindManyLimit`, 100 by default, and every matching session is deleted anyway. So for a user with more sessions than that, the rest get no `delete` call and no `released` event, whichever store you use. Their bindings can't be used, because their sessions are gone, but a custom store keeps them until you prune them.
+
+The default `dbscSession` table doesn't need the hook for this. Its `sessionId` references `session.id` with `on delete cascade`, so the database removes the row with its session. That holds only where the database enforces foreign keys. Better Auth's MongoDB and memory adapters, and SQLite with `PRAGMA foreign_keys` off, don't, so treat the default table there like a custom store.
+
+Prune bindings whose session is gone or expired, the way you prune sessions. That covers what a bulk delete leaves behind, and sessions that expire unseen, which Better Auth leaves in place. Don't expire a binding on a fixed TTL: sessions roll forward, and a binding that lapses before its session turns it back into a plain session. If sessions live only in `secondaryStorage`, Better Auth runs no delete hooks, so pruning is all there is.
 
 `bind` and `spend` must be atomic. Of two racing registrations, at most one binds, and of two requests carrying the same proof, at most one spends. `spend` also refuses a challenge older than the newest one spent. The default store does this with one guarded `incrementOne`. `createMemoryDbscStore()` is there for tests and single-instance development.
 
@@ -428,5 +432,6 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 - **DBSC requests skip Better Auth's origin check.** The browser's registration and refresh requests aren't guaranteed to carry `Origin`. On those two endpoints the CSRF defense is the signed proof over a server challenge, and refresh also requires the `Sec-Secure-Session-Id` header, which a page can't send cross-site without a preflight.
 - **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on. Each `multiSession()` or `admin_session` cookie adds two more, and so does a session that an earlier hook cached from somewhere the request doesn't carry a session token, such as an API key.
 - **Only a session the request created is offered DBSC.** A session reached through `multiSession()`'s `/multi-session/set-active` or `oneTimeToken()`'s `/one-time-token/verify` stays unbound until the user signs in again in that browser.
+- **A bulk delete past 100 sessions skips `delete` and `released` for the rest.** Better Auth runs session delete hooks only for the first `advanced.database.defaultFindManyLimit` rows. The default table's cascade still removes those bindings where the database enforces foreign keys. A custom store has to prune them. See [Store](#store).
 - **The `authorization` registration parameter isn't sent.** `verifyRegistrationProof` checks it when you pass one.
 - **Only the SQLite migration is checked in.** Postgres and MySQL come from the Better Auth CLI and haven't been tested here.

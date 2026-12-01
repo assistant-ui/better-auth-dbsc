@@ -889,8 +889,9 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       const skip = ctx.skipOriginCheck;
       const paths = [DBSC_REGISTER_PATH, DBSC_REFRESH_PATH];
       return {
-        // A binding goes with its session, whichever way Better Auth ends it. The default
-        // table also cascades; a custom store has only this.
+        // A binding goes with its session when Better Auth runs these hooks. A bulk delete
+        // runs them only for its first `defaultFindManyLimit` rows: the default table's
+        // cascade covers the rest, and a custom store has to prune them.
         options: {
           databaseHooks: {
             session: {
