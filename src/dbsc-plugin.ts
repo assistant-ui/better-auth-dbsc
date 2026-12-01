@@ -257,9 +257,17 @@ export interface DbscOptions {
      */
     sessionIdentifier?: string;
     /**
-     * Origins whose requests may make the browser refresh. `["*"]` lets a link or
-     * redirect from any site (an OAuth provider, another app) arrive with a fresh bound
-     * cookie instead of reading as signed out. Pass `[]` for same-site only.
+     * Hosts whose pages may make the browser refresh, besides the session's own origin
+     * (or its site, with `scope.includeSite`). Browsers compare each entry to the
+     * requesting page's host (W3C DBSC §8.4): `*` matches any host, `*.example.com`
+     * matches subdomains of `example.com` but not `example.com` itself, and any other
+     * entry must equal the host, lowercase, with no scheme, port, or path. Write
+     * `idp.example.com`, not `https://idp.example.com`; an entry no host can match is a
+     * startup error.
+     *
+     * `["*"]` lets a link or redirect from any site (an OAuth provider, another app)
+     * arrive with a fresh bound cookie instead of reading as signed out. `[]` adds no
+     * hosts.
      * @default ["*"]
      */
     allowedRefreshInitiators?: string[];
@@ -378,6 +386,24 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
   if (!/^[\x20-\x7e]+$/.test(sessionIdentifier)) {
     issues.push("`advanced.sessionIdentifier` must be non-empty printable ASCII.");
   }
+  const allowedRefreshInitiators = options.advanced?.allowedRefreshInitiators ?? ["*"];
+  if (!Array.isArray(allowedRefreshInitiators)) {
+    issues.push('`advanced.allowedRefreshInitiators` must be a list, such as `["*"]`.');
+  } else {
+    for (const entry of allowedRefreshInitiators) {
+      const fix = typeof entry === "string" ? refreshInitiatorFix(entry) : undefined;
+      if (fix === entry) continue;
+      const shown =
+        typeof entry === "string" && entry.trim() !== "" ? entry : JSON.stringify(entry);
+      issues.push(
+        `\`advanced.allowedRefreshInitiators\` entry \`${shown}\` never matches a host. ${
+          fix === undefined
+            ? "Use `*`, a host such as `idp.example.com`, or `*.` and a host, such as `*.example.com`."
+            : `Use \`${fix}\`, not \`${shown}\`.`
+        }`,
+      );
+    }
+  }
   const headers = options.advanced?.headers ?? "both";
   if (!["standard", "legacy", "both"].includes(headers)) {
     issues.push('`advanced.headers` must be "standard", "legacy", or "both".');
@@ -407,7 +433,7 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
     store: store === undefined ? undefined : typeof store === "function" ? store : () => store,
     advanced: {
       sessionIdentifier,
-      allowedRefreshInitiators: options.advanced?.allowedRefreshInitiators ?? ["*"],
+      allowedRefreshInitiators,
       headers,
     },
   };
@@ -1405,4 +1431,26 @@ function isOrigin(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The refresh initiator entry `value` was probably meant to be, or `undefined` when no
+ * guess fits. Browsers compare entries to the requesting page's host as a URL serializes
+ * it, and only `*` and a leading `*.` are wildcards (W3C DBSC §8.4), so an entry is
+ * valid exactly when this returns it unchanged.
+ */
+function refreshInitiatorFix(value: string): string | undefined {
+  const entry = value.trim();
+  if (entry === "*") return "*";
+  const wildcard = entry.startsWith("*");
+  const rest = wildcard ? entry.replace(/^\*\.?/, "") : entry;
+  let host: string;
+  try {
+    host = new URL(rest.includes("://") ? rest : `https://${rest}`).hostname;
+  } catch {
+    return undefined;
+  }
+  if (host === "") return undefined;
+  // `*.` only expands for domains, so an IP address can only be listed as itself.
+  return wildcard && !/^(\d+\.){3}\d+$|^\[/.test(host) ? `*.${host}` : host;
 }

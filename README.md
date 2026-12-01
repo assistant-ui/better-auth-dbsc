@@ -194,7 +194,7 @@ BetterAuthError: Invalid dbsc() options:
 | `store` | A `DbscStore`, or `(ctx) => DbscStore`, to keep bindings outside the default table. See [Store](#store). |
 | `schema` | Renames the `dbscSession` model or its fields. |
 | `advanced.sessionIdentifier` | The browser keys DBSC sessions by site and this value. One value per app means a new sign-in replaces the old DBSC session instead of adding another. Give apps that share a site different values. |
-| `advanced.allowedRefreshInitiators` | Sites whose links and redirects may trigger a refresh. `["*"]` lets a user coming back from an OAuth provider arrive signed in. `[]` allows same-site only. |
+| `advanced.allowedRefreshInitiators` | Hosts whose links and redirects may trigger a refresh, besides the session's own origin (or its site, with `scope.includeSite`). Browsers compare each entry to the requesting page's host: `*` matches any host, `*.example.com` matches subdomains of `example.com` but not `example.com` itself, and any other entry must equal the host, lowercase, with no scheme, port, or path. Write `idp.example.com`, not `https://idp.example.com`. An entry no host can match makes `dbsc()` refuse to start, with the corrected form in the error. `["*"]` lets a user coming back from an OAuth provider arrive signed in. `[]` adds no hosts. |
 | `advanced.headers` | `"standard"` sends `Secure-Session-*`, from the W3C draft and shipping Chrome. `"legacy"` sends `Sec-Session-*`, from the origin trial. `"both"` sends both. Request headers are always read under both names. |
 
 ## freshProof: sensitive actions

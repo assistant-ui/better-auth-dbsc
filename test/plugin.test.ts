@@ -1710,6 +1710,73 @@ describe("options", () => {
       }),
     ).toThrow("`freshProof.paths` entry `/admin/ban-user` is excluded by `enforcement.exclude`");
   });
+
+  // Browsers match each entry against the requesting page's serialized host (W3C DBSC
+  // §8.4), so these never match anything.
+  it("refuses refresh initiators no host can match and names the fix", () => {
+    expect(() =>
+      resolveDbscOptions({
+        rateLimit: { max: 0 },
+        advanced: {
+          allowedRefreshInitiators: [
+            "https://idp.example.com",
+            "idp.example.com:8443",
+            "idp.example.com/login",
+            "IdP.Example.com",
+            " idp.example.com",
+            "bücher.example",
+            "127.1",
+            "*example.com",
+            "*.127.0.0.1",
+            "",
+            "*.",
+            42 as unknown as string,
+          ],
+        },
+      }),
+    ).toThrowErrorMatchingInlineSnapshot(`
+      [BetterAuthError: Invalid dbsc() options:
+        - \`rateLimit.max\` must be a positive integer.
+        - \`advanced.allowedRefreshInitiators\` entry \`https://idp.example.com\` never matches a host. Use \`idp.example.com\`, not \`https://idp.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`idp.example.com:8443\` never matches a host. Use \`idp.example.com\`, not \`idp.example.com:8443\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`idp.example.com/login\` never matches a host. Use \`idp.example.com\`, not \`idp.example.com/login\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`IdP.Example.com\` never matches a host. Use \`idp.example.com\`, not \`IdP.Example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \` idp.example.com\` never matches a host. Use \`idp.example.com\`, not \` idp.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`bücher.example\` never matches a host. Use \`xn--bcher-kva.example\`, not \`bücher.example\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`127.1\` never matches a host. Use \`127.0.0.1\`, not \`127.1\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`*example.com\` never matches a host. Use \`*.example.com\`, not \`*example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`*.127.0.0.1\` never matches a host. Use \`127.0.0.1\`, not \`*.127.0.0.1\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`""\` never matches a host. Use \`*\`, a host such as \`idp.example.com\`, or \`*.\` and a host, such as \`*.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`*.\` never matches a host. Use \`*\`, a host such as \`idp.example.com\`, or \`*.\` and a host, such as \`*.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`42\` never matches a host. Use \`*\`, a host such as \`idp.example.com\`, or \`*.\` and a host, such as \`*.example.com\`.]
+    `);
+  });
+
+  it("accepts every refresh initiator a host can match and sends it unchanged", async () => {
+    const allowedRefreshInitiators = [
+      "*",
+      "idp.example.com",
+      "*.example.com",
+      "localhost",
+      "127.0.0.1",
+      "[::1]",
+      "xn--bcher-kva.example",
+    ];
+    expect(
+      resolveDbscOptions({ advanced: { allowedRefreshInitiators } }).advanced
+        .allowedRefreshInitiators,
+    ).toEqual(allowedRefreshInitiators);
+    expect(resolveDbscOptions().advanced.allowedRefreshInitiators).toEqual(["*"]);
+    expect(
+      resolveDbscOptions({ advanced: { allowedRefreshInitiators: [] } }).advanced
+        .allowedRefreshInitiators,
+    ).toEqual([]);
+
+    const { auth } = await createTestAuth({ advanced: { allowedRefreshInitiators } });
+    const { register } = await signUpAndBind(auth);
+    expect(register.status).toBe(200);
+    expect((await register.json()).allowed_refresh_initiators).toEqual(allowedRefreshInitiators);
+  });
 });
 
 describe("better auth conventions", () => {
