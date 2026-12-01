@@ -10,7 +10,9 @@ import {
   admin,
   anonymous,
   bearer,
+  deviceAuthorization,
   emailOTP,
+  genericOAuth,
   jwt,
   magicLink,
   multiSession,
@@ -651,6 +653,45 @@ describe("which sessions are offered DBSC", () => {
     await expectThiefStillDenied(thief, owner);
   });
 
+  it("does not offer DBSC for a session deviceAuthorization() hands out as a token", async () => {
+    const { auth } = await createTestAuth(denyUnbound, {
+      plugins: [deviceAuthorization(), bearer()],
+    });
+    const owner = new Browser(auth);
+    await owner.signUp();
+    const thief = new Browser(auth);
+    thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+    await expectThiefStillDenied(thief, owner);
+
+    // The copied cookie approves the thief's own device code, and the poll creates a session.
+    const device = new Browser(auth);
+    const code = await (await device.post("/device/code", { client_id: "cli" })).json();
+    expect((await thief.fetch(`/device?user_code=${code.user_code}`)).status).toBe(200);
+    expect((await thief.post("/device/approve", { userCode: code.user_code })).status).toBe(200);
+    const poll = await device.post("/device/token", {
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: code.device_code,
+      client_id: "cli",
+    });
+    expect(poll.status).toBe(200);
+    expect(poll.headers.get("secure-session-registration")).toBeNull();
+    expect(poll.headers.get("sec-session-registration")).toBeNull();
+
+    const { access_token } = await poll.json();
+    const update = await device.fetch("/update-user", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${access_token}`,
+        "content-type": "application/json",
+        origin: ORIGIN,
+      },
+      body: JSON.stringify({ name: "thief was here" }),
+    });
+    expect(update.status).toBe(403);
+    expect((await update.json()).code).toBe("DBSC_BINDING_REQUIRED");
+    expect((await owner.getSession())!.user.name).toBe("Test User");
+  });
+
   it("offers DBSC through auth.api only for a session the call created", async () => {
     const { auth } = await createTestAuth({}, { plugins: [multiSession()] });
     const email = `user-${crypto.randomUUID()}@example.com`;
@@ -684,6 +725,49 @@ describe("which sessions are offered DBSC", () => {
 
   /** Each signs a new browser in a different way, and returns the response that did it. */
   const signIns: Record<string, () => Promise<{ browser: Browser; response: Response }>> = {
+    "an email sign-in": async () => {
+      const { auth } = await createTestAuth();
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      await new Browser(auth).signUp(email);
+      const browser = new Browser(auth);
+      return { browser, response: await browser.signIn(email) };
+    },
+    "an OAuth callback": async () => {
+      const { auth } = await createTestAuth(
+        {},
+        {
+          plugins: [
+            genericOAuth({
+              config: [
+                {
+                  providerId: "idp",
+                  clientId: "client",
+                  clientSecret: "secret",
+                  authorizationUrl: "https://idp.example.com/authorize",
+                  tokenUrl: "https://idp.example.com/token",
+                  getToken: async () => ({ accessToken: "idp-access-token" }),
+                  getUserInfo: async () => ({
+                    id: "idp-user",
+                    email: "oauth@example.com",
+                    emailVerified: true,
+                    name: "OAuth User",
+                  }),
+                },
+              ],
+            }),
+          ],
+        },
+      );
+      const browser = new Browser(auth);
+      const started = await browser.post("/sign-in/social", {
+        provider: "idp",
+        callbackURL: "/dashboard",
+      });
+      const state = new URL((await started.json()).url).searchParams.get("state");
+      const response = await browser.fetch(`/callback/idp?code=idp-code&state=${state}`);
+      expect(new URL(response.headers.get("location")!, ORIGIN).pathname).toBe("/dashboard");
+      return { browser, response };
+    },
     "a magic link": async () => {
       let token = "";
       const sendMagicLink = async (data: { token: string }) => void (token = data.token);
@@ -691,6 +775,18 @@ describe("which sessions are offered DBSC", () => {
       const browser = new Browser(auth);
       await browser.post("/sign-in/magic-link", { email: "magic@example.com" });
       const response = await browser.fetch(`/magic-link/verify?token=${token}`);
+      return { browser, response };
+    },
+    "a magic link that redirects": async () => {
+      let token = "";
+      const sendMagicLink = async (data: { token: string }) => void (token = data.token);
+      const { auth } = await createTestAuth({}, { plugins: [magicLink({ sendMagicLink })] });
+      const browser = new Browser(auth);
+      await browser.post("/sign-in/magic-link", { email: "magic@example.com" });
+      const response = await browser.fetch(
+        `/magic-link/verify?token=${token}&callbackURL=/dashboard`,
+      );
+      expect(new URL(response.headers.get("location")!, ORIGIN).pathname).toBe("/dashboard");
       return { browser, response };
     },
     "an email OTP": async () => {
@@ -729,10 +825,21 @@ describe("which sessions are offered DBSC", () => {
 
   it.each(Object.entries(signIns))("offers DBSC for a session created by %s", async (_, signIn) => {
     const { browser, response } = await signIn();
-    expect(response.status).toBe(200);
+    expect([200, 302]).toContain(response.status);
     const offered = response.headers.get("secure-session-registration");
     const device = await Device.create();
     const register = await browser.register(await device.registrationProof(challengeFrom(offered)));
+    expect(register.status).toBe(200);
+    expect(await browser.status()).toBe("bound");
+  });
+
+  it.each<[string, Partial<BetterAuthOptions>]>([
+    ["a cookie prefix", { advanced: { disableOriginCheck: false, cookiePrefix: "my-app" } }],
+    ["the __Secure- prefix", { advanced: { disableOriginCheck: false, useSecureCookies: true } }],
+    ["the session cookie cache", { session: { cookieCache: { enabled: true } } }],
+  ])("offers DBSC on sign-up with %s", async (_, options) => {
+    const { auth } = await createTestAuth({}, options);
+    const { browser, register } = await signUpAndBind(auth);
     expect(register.status).toBe(200);
     expect(await browser.status()).toBe("bound");
   });
