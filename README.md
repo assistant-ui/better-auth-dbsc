@@ -221,6 +221,8 @@ A navigation (`Sec-Fetch-Mode: navigate`), such as a link to `/oauth2/authorize`
 
 An endpoint that another endpoint runs inside the same request is checked once. The OAuth provider's consent and continue endpoints re-enter `/oauth2/authorize` through the hook pipeline, so listing both `/oauth2/consent` and `/oauth2/authorize` asks for one proof, not two.
 
+Run one sensitive action at a time. The browser keeps one fresh-proof challenge, in one cookie, so when two different `freshProof` actions are sent together, the challenge set last replaces the other. One refresh answers only the challenge the browser kept: after the retries, one action has run and the other comes back `403 DBSC_FRESH_PROOF_REQUIRED` with nothing changed. Sent again through `dbscClient()` or `fetchWithFreshProof`, it passes. The same action sent twice at once runs once, and the second copy is refused.
+
 `unbound` decides what sessions that aren't bound get on those paths:
 - `"allow"` passes them.
 - `"fresh-session"` passes them only while they're younger than Better Auth's `session.freshAge`, else `403 SESSION_NOT_FRESH`.
@@ -424,6 +426,7 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 ## Limits
 
 - **Not tested against real Chrome.** The wire format follows the W3C Editor's Draft (November 2026). Because Chrome builds have differed, the proof parser also accepts the key in the payload (`jwk` or `key`) and a string `iat`. Try it on Chrome 146+ on Windows before relying on it.
+- **One sensitive action at a time.** Of two different `freshProof` actions sent together, one is still refused after the client's retry, with nothing changed, and passes when sent again (see [freshProof](#freshproof-sensitive-actions)). The browser keeps one challenge cookie, and `spend` refuses a challenge older than the newest one spent, so even two kept challenges would both pass only if their retries arrived in the order they were issued. Answering both needs spend state per action, a change to `DbscStore` and the `dbscSession` table.
 - **Paths outside `freshProof` stay exposed for up to `boundCookieMaxAge`.** Someone who copies both cookies can use them until the bound cookie expires.
 - **DBSC requests skip Better Auth's origin check.** The browser's registration and refresh requests aren't guaranteed to carry `Origin`. On those two endpoints the CSRF defense is the signed proof over a server challenge, and refresh also requires the `Sec-Secure-Session-Id` header, which a page can't send cross-site without a preflight.
 - **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on. Each `multiSession()` or `admin_session` cookie adds two more, and so does a session that an earlier hook cached from somewhere the request doesn't carry a session token, such as an API key.
