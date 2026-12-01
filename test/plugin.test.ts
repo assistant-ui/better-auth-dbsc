@@ -16,6 +16,7 @@ import {
   dbsc,
   DBSC_ERROR_CODES,
   resolveDbscOptions,
+  type DbscCarrier,
   type DbscEvent,
   type DbscOptions,
   type DbscStoreAdapter,
@@ -1015,6 +1016,208 @@ describe("enforce", () => {
     expect((await thief.fetch("/list-sessions")).status).toBe(200);
     expect((await thief.fetch("/get-session")).status).toBe(200);
     expect(seen).toEqual([ownerSession.session.id, null]);
+  });
+
+  it("drops nothing while enforcement is off, and the hook reports once", async () => {
+    const seen: (string | null)[] = [];
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { enforcement: { enabled: false }, onEvent: (event) => void events.push(event) },
+      checkFirst(seen),
+    );
+    const { browser: owner } = await signUpAndBind(auth);
+    const ownerSession = (await owner.getSession())!;
+    const thief = new Browser(auth);
+    thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+    seen.length = 0;
+    expect((await thief.fetch("/list-sessions")).status).toBe(200);
+    expect(seen).toEqual([ownerSession.session.id]);
+    expect(events.filter(({ type }) => type === "credential_missing")).toEqual([
+      {
+        type: "credential_missing",
+        sessionId: ownerSession.session.id,
+        userId: ownerSession.user.id,
+        via: "cookie",
+      },
+    ]);
+  });
+});
+
+describe("enforcement off", () => {
+  /** Answers with the request as the endpoint got it, after every before hook ran. */
+  const echo = {
+    id: "echo",
+    endpoints: {
+      echo: createAuthEndpoint("/echo", { method: "GET", requireHeaders: true }, async (ctx) =>
+        ctx.json({
+          cookie: ctx.headers.get("cookie"),
+          authorization: ctx.headers.get("authorization"),
+          disableCookieCache: (ctx.query as Record<string, unknown> | undefined)
+            ?.disableCookieCache,
+          session: ctx.context.session?.session.id ?? null,
+        }),
+      ),
+    },
+  } satisfies BetterAuthPlugin;
+  type Echoed = {
+    cookie: string | null;
+    authorization: string | null;
+    disableCookieCache?: unknown;
+    session: string | null;
+  };
+
+  it("reports a copied cookie and lets it through, signed in", async () => {
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth({
+      enforcement: { enabled: false, exclude: ["/list-sessions"] },
+      onEvent: (event) => void events.push(event),
+    });
+    const { browser: owner } = await signUpAndBind(auth);
+    const ownerSession = (await owner.getSession())!;
+    const thief = new Browser(auth);
+    thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+    events.length = 0;
+    expect((await thief.getSession())?.session.id).toBe(ownerSession.session.id);
+    expect(events).toEqual([
+      {
+        type: "credential_missing",
+        sessionId: ownerSession.session.id,
+        userId: ownerSession.user.id,
+        via: "cookie",
+      },
+    ]);
+
+    // Where enforcement would leave the request alone, so does the report.
+    events.length = 0;
+    expect((await thief.fetch("/list-sessions")).status).toBe(200);
+    // The owner proves the session, so it is not reported.
+    expect(await owner.getSession()).not.toBeNull();
+    expect(events).toEqual([]);
+  });
+
+  it("hands the endpoint the request as it arrived, and reports what enforcement would", async () => {
+    /** Four bound sessions, one per carrier, copied into one jar without their bound cookies. */
+    const copiedEverywhere = async (enabled: boolean) => {
+      const events: DbscEvent[] = [];
+      const { auth, database } = await createTestAuth(
+        { enforcement: { enabled }, onEvent: (event) => void events.push(event) },
+        { plugins: [readsSessionPlugin, admin(), echo] },
+        { dbscLast: true },
+      );
+      const missingFor = async (browser: Browser, via: DbscCarrier) => {
+        const { session } = (await browser.getSession())!;
+        return { type: "credential_missing", sessionId: session.id, userId: session.userId, via };
+      };
+      const cookieOwner = (await signUpAndBind(auth)).browser;
+      const bearerOwner = (await signUpAndBind(auth)).browser;
+      const multiOwner = (await signUpAndBind(auth)).browser;
+      const adminOwner = (await signUpAndBind(auth)).browser;
+      const missing = {
+        cookie: await missingFor(cookieOwner, "cookie"),
+        bearer: await missingFor(bearerOwner, "bearer"),
+        multi: await missingFor(multiOwner, "multi-session"),
+        admin: await missingFor(adminOwner, "admin-session"),
+      };
+      database
+        .prepare('update "user" set "role" = ? where "id" = ?')
+        .run("admin", missing.admin.userId as string);
+      const target = new Browser(auth);
+      await target.signUp();
+      const userId = (await target.getSession())!.user.id;
+      expect((await adminOwner.post("/admin/impersonate-user", { userId })).status).toBe(200);
+
+      const thief = new Browser(auth);
+      thief.cookies.set(SESSION_COOKIE, cookieOwner.cookies.get(SESSION_COOKIE)!);
+      const multiToken = tokenOf(multiOwner).split(".")[0]!.toLowerCase();
+      thief.cookies.set(
+        `${SESSION_COOKIE}_multi-${multiToken}`,
+        multiOwner.cookies.get(SESSION_COOKIE)!,
+      );
+      thief.cookies.set(
+        ...[...adminOwner.cookies].find(([name]) => name.endsWith("admin_session"))!,
+      );
+      const authorization = `Bearer ${tokenOf(bearerOwner)}`;
+      /** The jar's cookies, with or without the bearer token: what the endpoint got, and the events. */
+      const send = async (withBearer: boolean) => {
+        events.length = 0;
+        const headers: Record<string, string> = withBearer ? { authorization } : {};
+        const response = await thief.fetch("/echo", { headers });
+        const echoed = response.ok ? ((await response.json()) as Echoed) : null;
+        return { status: response.status, echoed, events: [...events] };
+      };
+      return { send, cookie: thief.cookieHeader, authorization, missing };
+    };
+
+    const observed = await copiedEverywhere(false);
+    const { missing } = observed;
+    // Nothing dropped or flagged, and the session a plugin before dbsc() read is still there.
+    expect(await observed.send(true)).toEqual({
+      status: 200,
+      echoed: {
+        cookie: observed.cookie,
+        authorization: observed.authorization,
+        session: missing.cookie.sessionId,
+      },
+      events: [missing.cookie, missing.bearer, missing.multi, missing.admin],
+    });
+    expect(await observed.send(false)).toEqual({
+      status: 200,
+      echoed: { cookie: observed.cookie, authorization: null, session: missing.cookie.sessionId },
+      events: [missing.cookie, missing.multi, missing.admin],
+    });
+
+    // The same requests with enforcement on: the same events, then a refusal or the drops.
+    const enforced = await copiedEverywhere(true);
+    expect(await enforced.send(true)).toEqual({
+      status: 401,
+      echoed: null,
+      events: [
+        enforced.missing.cookie,
+        enforced.missing.bearer,
+        enforced.missing.multi,
+        enforced.missing.admin,
+      ],
+    });
+    expect(await enforced.send(false)).toEqual({
+      status: 200,
+      echoed: { cookie: "", authorization: null, session: null },
+      events: [enforced.missing.cookie, enforced.missing.multi, enforced.missing.admin],
+    });
+  });
+
+  it("leaves the session cookie cache to Better Auth", async () => {
+    const revoked = async (enabled: boolean) => {
+      const { auth } = await createTestAuth(
+        { enforcement: { enabled } },
+        {
+          plugins: [readsSessionPlugin, echo],
+          session: { cookieCache: { enabled: true, maxAge: 300 } },
+        },
+        { dbscLast: true },
+      );
+      const browser = new Browser(auth);
+      await browser.signUp();
+      const { session } = (await browser.getSession())!;
+      expect([...browser.cookies.keys()].some((name) => name.endsWith("session_data"))).toBe(true);
+      await (await auth.$context).internalAdapter.deleteSession(String(session.token));
+      const cookie = browser.cookieHeader;
+      const echoed = (await (await browser.fetch("/echo")).json()) as Echoed;
+      return { echoed, cookie, sessionId: String(session.id) };
+    };
+
+    const observed = await revoked(false);
+    expect(observed.echoed).toEqual({
+      cookie: observed.cookie,
+      authorization: null,
+      session: observed.sessionId,
+    } satisfies Echoed);
+
+    const enforced = await revoked(true);
+    expect(enforced.echoed.disableCookieCache).toBe(true);
+    expect(enforced.echoed.cookie).not.toContain("session_data");
+    expect(enforced.echoed.session).toBeNull();
   });
 });
 
