@@ -181,7 +181,12 @@ export interface DbscOptions {
    */
   enforcement?: {
     /**
-     * `false` binds sessions but never drops or refuses anything. For rollouts.
+     * `false` is for rollouts: sessions are bound and every request is still checked, and
+     * `onEvent` gets `credential_missing` exactly as with enforcement, but nothing is dropped
+     * or refused and the endpoint gets the request as it arrived. Watch the events, then turn
+     * it on. The check costs the same reads as enforcement: the session and its binding for
+     * each session token a request carries, on every request while the top-level `enabled`
+     * is on. `freshProof` needs it on: `dbsc()` refuses to start rather than skip its proofs.
      * @default true
      */
     enabled?: boolean;
@@ -370,6 +375,12 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
       );
     }
   }
+  // With enforcement off the gate refuses nothing, fresh proofs included.
+  if (!(options.enforcement?.enabled ?? true) && freshProofEntries.length > 0) {
+    issues.push(
+      "`freshProof.paths` is set while `enforcement.enabled` is `false`, which would skip every fresh proof. Turn `enforcement.enabled` on, or remove `freshProof`.",
+    );
+  }
   const freshProofExpiresIn = options.freshProof?.expiresIn ?? 60;
   positiveInteger(freshProofExpiresIn, "freshProof.expiresIn");
   const rateLimit = {
@@ -540,6 +551,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    */
   const answeredRequests = new WeakSet<Request>();
 
+  /**
+   * Requests already reported with enforcement off. Nothing is dropped there, so an endpoint
+   * dispatched inside the same request would report its cookies again.
+   */
+  const observedRequests = new WeakSet<Request>();
+
   const storeFor = (context: AuthContext): DbscStore =>
     config.store?.(context) ??
     createAdapterDbscStore(context.adapter as unknown as DbscStoreAdapter);
@@ -578,34 +595,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   }
 
   /**
-   * Checks every session token the request carries, not only the one the endpoint will
+   * Reads every session token the request carries, not only the one the endpoint will
    * read: the session cookie, `Authorization: Bearer` (the `bearer()` plugin turns it into
    * the session cookie in its own before hook, which may run after this one and rebuilds
    * the cookie header from the original request), `multiSession()`'s per-session cookies,
-   * and `admin()`'s `admin_session` cookie while impersonating. A bound session that the
-   * bound cookie does not prove must not reach any endpoint by any of them.
+   * and `admin()`'s `admin_session` cookie while impersonating. Reports each bound session
+   * the bound cookie does not prove as `credential_missing`, once per session.
    *
-   * - With a bearer token, dropping cookies cannot work, because `bearer()` may write the
-   *   cookie header after this hook. So a request that carries a bound session is refused
-   *   with 401 unless the bound cookie proves every bound session in it and the bearer
-   *   token and the session cookie, where they name a session, name that same one.
-   * - Without one, every cookie naming an unproven bound session is dropped.
-   * - A session already read in this request, which Better Auth caches on
-   *   `ctx.context.session` and answers later reads from, gets the same check. One that
-   *   fails is cleared, so the endpoint reads the gated request again.
-   *
-   * Drops apply to `ctx.headers` at once, because Better Auth applies the changes a hook
-   * returns only after every before hook has run, and the hooks in between read the request
-   * as it arrived. Every later hook parses the cookies anew, so `dbsc()`'s own hook, run
-   * after `enforce`, finds nothing left to drop or report.
-   *
-   * Returns the cookies to drop and the sessions an endpoint may act as.
+   * Reads and reports only: the request, its cookies, and `ctx.context.session` are left as
+   * they are. With enforcement off, this is all the hook runs.
    */
-  async function gate(ctx: HookContext): Promise<{
-    drop: Set<string>;
-    disableCookieCache: boolean;
-    sessions: Exclude<SessionState, { kind: "none" | "unproven" }>[];
-  }> {
+  async function inspect(ctx: HookContext) {
     const sessionCookie = ctx.context.authCookies.sessionToken.name;
     const cookieToken = await readSessionToken(ctx);
     const bearerToken = readBearerToken(ctx);
@@ -639,6 +639,35 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       reported.add(token);
       await emit(ctx, { type: "credential_missing", ...ids(state.session), via });
     }
+    return { cookieToken, bearerToken, resolved, unproven, stateOf };
+  }
+
+  /**
+   * Acts on what `inspect` found: a bound session that the bound cookie does not prove must
+   * not reach any endpoint by any carrier.
+   *
+   * - With a bearer token, dropping cookies cannot work, because `bearer()` may write the
+   *   cookie header after this hook. So a request that carries a bound session is refused
+   *   with 401 unless the bound cookie proves every bound session in it and the bearer
+   *   token and the session cookie, where they name a session, name that same one.
+   * - Without one, every cookie naming an unproven bound session is dropped.
+   * - A session already read in this request, which Better Auth caches on
+   *   `ctx.context.session` and answers later reads from, gets the same check. One that
+   *   fails is cleared, so the endpoint reads the gated request again.
+   *
+   * Drops apply to `ctx.headers` at once, because Better Auth applies the changes a hook
+   * returns only after every before hook has run, and the hooks in between read the request
+   * as it arrived. Every later hook parses the cookies anew, so `dbsc()`'s own hook, run
+   * after `enforce`, finds nothing left to drop or report.
+   *
+   * Returns the cookies to drop and the sessions an endpoint may act as.
+   */
+  async function gate(ctx: HookContext): Promise<{
+    drop: Set<string>;
+    disableCookieCache: boolean;
+    sessions: Exclude<SessionState, { kind: "none" | "unproven" }>[];
+  }> {
+    const { cookieToken, bearerToken, resolved, unproven, stateOf } = await inspect(ctx);
     const cookieState = await stateOf(cookieToken);
     const bearerState = await stateOf(bearerToken);
 
@@ -884,8 +913,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     return config.scope.origin ?? new URL(ctx.context.baseURL).origin;
   }
 
-  const enforced = (path: string | undefined) =>
-    config.enforcement.enabled &&
+  /** Paths the gate covers, whether enforcement is on or only observing. */
+  const gated = (path: string | undefined) =>
     path !== DBSC_REGISTER_PATH &&
     path !== DBSC_REFRESH_PATH &&
     !isExcluded(path, config.enforcement.exclude);
@@ -1257,9 +1286,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     hooks: {
       before: [
         {
-          matcher: (ctx) => enforced(ctx.path),
+          matcher: (ctx) => gated(ctx.path),
           handler: createAuthMiddleware(async (ctx) => {
             if (!(await config.enabled())) return;
+            // Rollout: report what enforcement would, and hand the endpoint the request as
+            // it arrived. `freshProof` can't be set here: options refuse it.
+            if (!config.enforcement.enabled) {
+              if (ctx.request && observedRequests.has(ctx.request)) return;
+              if (ctx.request) observedRequests.add(ctx.request);
+              await inspect(ctx);
+              return;
+            }
             const { drop, sessions, disableCookieCache } = await gate(ctx);
             // As if those cookies were absent: the endpoint answers as signed out, and
             // nothing it does can touch the owner's session.
@@ -1377,11 +1414,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
      * ```
      *
      * It drops what the hook would drop and throws the hook's `401` for a bearer request,
-     * and does nothing where the hook does nothing (`enabled`, `enforcement`). The hook
-     * still runs afterwards, finds the request already checked, and adds `freshProof`.
+     * and does nothing where the hook does nothing (`enabled`, `enforcement.exclude`). The hook
+     * still runs afterwards, finds the request already checked, and adds `freshProof`. With
+     * `enforcement.enabled: false` it does nothing, and the hook reports what it finds, once.
      */
     async enforce(ctx: HookContext): Promise<void> {
-      if (!enforced(ctx.path) || !(await config.enabled())) return;
+      if (!config.enforcement.enabled || !gated(ctx.path) || !(await config.enabled())) return;
       await gate(ctx);
     },
   } satisfies BetterAuthPlugin & { enforce(ctx: HookContext): Promise<void> };
