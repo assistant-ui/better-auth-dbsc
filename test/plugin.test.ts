@@ -963,6 +963,35 @@ for (const dbscLast of [false, true]) {
       expect(await adminBrowser.status()).toBe("bound");
     });
 
+    it("reports nothing and keeps refreshing while a bound admin impersonates, with enforcement off", async () => {
+      const events: DbscEvent[] = [];
+      const { clock, adminBrowser, device, adminSession } = await impersonating({
+        enforcement: { enabled: false },
+        onEvent: (event) => void events.push(event),
+      });
+      for (let i = 0; i < 3; i++) {
+        const session = await adminBrowser.getSession();
+        expect(session?.session.impersonatedBy).toBe(adminSession.user.id);
+      }
+      expect(events.filter(({ type }) => type === "credential_missing")).toEqual([]);
+      clock.advance(301);
+      const challenged = await adminBrowser.refresh();
+      expect(challenged.status).toBe(403);
+      const challenge = challengeFrom(challenged.headers.get("secure-session-challenge"));
+      expect((await adminBrowser.refresh(await device.refreshProof(challenge))).status).toBe(200);
+      expect(events).toContainEqual({
+        type: "refreshed",
+        sessionId: adminSession.session.id,
+        userId: adminSession.user.id,
+      });
+
+      expect((await adminBrowser.getSession())?.session.impersonatedBy).toBe(adminSession.user.id);
+      expect(events.filter(({ type }) => type === "credential_missing")).toEqual([]);
+      const stop = await adminBrowser.post("/admin/stop-impersonating", {});
+      expect(stop.status).toBe(200);
+      expect(await adminBrowser.status()).toBe("bound");
+    });
+
     it("does not refresh a bound admin's session for a copied admin_session cookie", async () => {
       const events: DbscEvent[] = [];
       const { auth, adminSession, adminBrowser } = await impersonating({
