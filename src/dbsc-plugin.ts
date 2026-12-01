@@ -190,8 +190,8 @@ export interface DbscOptions {
    * Endpoints whose effects outlast a copied cookie (adding a passkey, changing the
    * email) and so need a proof made after the request arrived. On a bound session the
    * first attempt is refused with `403 DBSC_FRESH_PROOF_REQUIRED` and the bound cookie
-   * removed; the browser refreshes with its key and the retry passes once. Use
-   * `auth.api.requireFreshProof` for your own routes.
+   * removed; the browser refreshes with its key and the retry passes once. `dbscClient()`
+   * sends that retry. Use `auth.api.requireFreshProof` for your own routes.
    */
   freshProof?: {
     /**
@@ -1165,8 +1165,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
        * `await auth.api.requireFreshProof({ headers, body: { action: "delete-account" } })`.
        *
        * - `answered`: a bound session proved itself after this action's challenge. Go on.
-       * - `challenge`: refuse the request and forward the `Set-Cookie` headers (call with
-       *   `returnHeaders: true`, or use the `nextCookies()` plugin). The client retries once.
+       * - `challenge`: refuse the request before it changes anything, with `403` and
+       *   `DBSC_ERROR_CODES.DBSC_FRESH_PROOF_REQUIRED` as JSON, and forward the `Set-Cookie`
+       *   headers (call with `returnHeaders: true`, or use the `nextCookies()` plugin).
+       *   `fetchWithFreshProof` from `/client` sends the request once more.
        * - `unbound`: a plain session; apply whatever fresh-proof you use without DBSC.
        * - `no-session` and `off`: nothing was checked.
        */
