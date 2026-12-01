@@ -99,7 +99,9 @@ export type DbscEvent =
   | { type: "proof_rejected"; sessionId: string; userId: string; reason: string }
   /**
    * A bound session arrived without a live bound cookie and was treated as signed out.
-   * Expected now and then from a real browser; a burst of them is a copied cookie.
+   * Expected now and then from a real browser. A burst `via` `cookie`, `bearer`, or
+   * `admin-session` points to a copied cookie. `multi-session` also comes on every request
+   * from a browser with several accounts bound through `multiSession()`.
    */
   | {
       type: "credential_missing";
@@ -262,9 +264,17 @@ export interface DbscOptions {
      */
     sessionIdentifier?: string;
     /**
-     * Origins whose requests may make the browser refresh. `["*"]` lets a link or
-     * redirect from any site (an OAuth provider, another app) arrive with a fresh bound
-     * cookie instead of reading as signed out. Pass `[]` for same-site only.
+     * Hosts whose pages may make the browser refresh, besides the session's own origin
+     * (or its site, with `scope.includeSite`). Browsers compare each entry to the
+     * requesting page's host (W3C DBSC §8.4): `*` matches any host, `*.example.com`
+     * matches subdomains of `example.com` but not `example.com` itself, and any other
+     * entry must equal the host, lowercase, with no scheme, port, or path. Write
+     * `idp.example.com`, not `https://idp.example.com`; an entry no host can match is a
+     * startup error.
+     *
+     * `["*"]` lets a link or redirect from any site (an OAuth provider, another app)
+     * arrive with a fresh bound cookie instead of reading as signed out. `[]` adds no
+     * hosts.
      * @default ["*"]
      */
     allowedRefreshInitiators?: string[];
@@ -389,6 +399,24 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
   if (!/^[\x20-\x7e]+$/.test(sessionIdentifier)) {
     issues.push("`advanced.sessionIdentifier` must be non-empty printable ASCII.");
   }
+  const allowedRefreshInitiators = options.advanced?.allowedRefreshInitiators ?? ["*"];
+  if (!Array.isArray(allowedRefreshInitiators)) {
+    issues.push('`advanced.allowedRefreshInitiators` must be a list, such as `["*"]`.');
+  } else {
+    for (const entry of allowedRefreshInitiators) {
+      const fix = typeof entry === "string" ? refreshInitiatorFix(entry) : undefined;
+      if (fix === entry) continue;
+      const shown =
+        typeof entry === "string" && entry.trim() !== "" ? entry : JSON.stringify(entry);
+      issues.push(
+        `\`advanced.allowedRefreshInitiators\` entry \`${shown}\` never matches a host. ${
+          fix === undefined
+            ? "Use `*`, a host such as `idp.example.com`, or `*.` and a host, such as `*.example.com`."
+            : `Use \`${fix}\`, not \`${shown}\`.`
+        }`,
+      );
+    }
+  }
   const headers = options.advanced?.headers ?? "both";
   if (!["standard", "legacy", "both"].includes(headers)) {
     issues.push('`advanced.headers` must be "standard", "legacy", or "both".');
@@ -418,7 +446,7 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
     store: store === undefined ? undefined : typeof store === "function" ? store : () => store,
     advanced: {
       sessionIdentifier,
-      allowedRefreshInitiators: options.advanced?.allowedRefreshInitiators ?? ["*"],
+      allowedRefreshInitiators,
       headers,
     },
   };
@@ -508,6 +536,15 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   const releasing = new WeakSet<object>();
 
   /**
+   * Tokens of the sessions created in each request, keyed by its `ctx.context`, which
+   * Better Auth's session `create.after` hook and the endpoint's after hooks share. Only
+   * these are offered DBSC. A request can also set a session it did not create, such as
+   * `multiSession()`'s set-active or `oneTimeToken()`'s verify, and offering that one
+   * would let a copied cookie bind the owner's session to the thief's key.
+   */
+  const createdSessions = new WeakMap<object, Set<string>>();
+
+  /**
    * Requests that answered a `freshProof` path. An endpoint dispatched inside the same
    * request (the OAuth provider's consent re-enters `/oauth2/authorize` this way) is not
    * challenged again: the answer was spent on the outer one, so it could never pass.
@@ -582,13 +619,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       if (typeof token === "string" && token)
         carried.push({ via: "multi-session", token, cookie: name });
     }
-    // While an admin impersonates someone, `admin()` keeps the admin's own session token
-    // in this signed cookie as `<token>:<dont remember>`, and `/admin/stop-impersonating`
-    // swaps it back in as the session cookie.
-    const adminCookie = ctx.context.createAuthCookie("admin_session").name;
-    const adminValue = await ctx.getSignedCookie(adminCookie, ctx.context.secret);
-    const adminToken = typeof adminValue === "string" ? adminValue.split(":")[0] : undefined;
-    if (adminToken) carried.push({ via: "admin-session", token: adminToken, cookie: adminCookie });
+    const adminSession = await readAdminSession(ctx);
+    if (adminSession) carried.push({ via: "admin-session", ...adminSession });
 
     const states = new Map<string, Promise<SessionState>>();
     const stateOf = (token: string | null) => {
@@ -849,6 +881,34 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     return ctx.json(DBSC_TERMINATE);
   }
 
+  /**
+   * The bound session a refresh is for: the session cookie's. While an admin impersonates
+   * someone, that cookie holds the impersonation session, which is never offered DBSC, and
+   * the browser still refreshes the admin's own, kept in `admin_session`. Either way the
+   * proof must come from that session's key.
+   */
+  async function refreshTarget(ctx: HookContext) {
+    const live = async (token: string | null | undefined) => {
+      const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
+      return found && new Date(found.session.expiresAt).getTime() > config.now() ? found : null;
+    };
+    const store = storeFor(ctx.context);
+    const token = await readSessionToken(ctx);
+    const found = await live(token);
+    if (!token || !found) return "no_session" as const;
+    const binding = await store.find(found.session.id);
+    if (binding) return { token, found, binding };
+
+    const impersonator: unknown = found.session.impersonatedBy;
+    const admin = impersonator ? await readAdminSession(ctx) : null;
+    const adminFound = await live(admin?.token);
+    if (!admin || !adminFound || adminFound.session.userId !== impersonator)
+      return "not_bound" as const;
+    const adminBinding = await store.find(adminFound.session.id);
+    if (!adminBinding) return "not_bound" as const;
+    return { token: admin.token, found: adminFound, binding: adminBinding };
+  }
+
   function appOrigin(ctx: HookContext): string {
     return config.scope.origin ?? new URL(ctx.context.baseURL).origin;
   }
@@ -888,6 +948,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
         options: {
           databaseHooks: {
             session: {
+              create: {
+                async after(session: Session, endpoint) {
+                  if (!endpoint) return;
+                  const tokens = createdSessions.get(endpoint.context) ?? new Set<string>();
+                  createdSessions.set(endpoint.context, tokens.add(session.token));
+                },
+              },
               delete: {
                 async before(session: Session) {
                   // Only worth a read when someone listens for `released`.
@@ -1064,14 +1131,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           if (parseSfString(claimedId) !== config.advanced.sessionIdentifier)
             return terminate(ctx, "other_identifier");
 
-          const token = await readSessionToken(ctx);
-          const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
-          if (!token || !found || new Date(found.session.expiresAt).getTime() <= config.now()) {
-            return terminate(ctx, "no_session");
-          }
+          const target = await refreshTarget(ctx);
+          if (typeof target === "string") return terminate(ctx, target);
+          const { token, found, binding } = target;
           const store = storeFor(ctx.context);
-          const binding = await store.find(found.session.id);
-          if (!binding) return terminate(ctx, "not_bound");
 
           const askAgain = async (reason: "missing_proof" | "stale_challenge" | "replayed") => {
             await emit(ctx, { type: "refresh_challenged", ...ids(found.session), reason });
@@ -1289,10 +1352,14 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             }
             const issued = ctx.context.newSession;
             if (!issued) return;
-            // `newSession` is also set when an existing session is refreshed. Only a token
-            // the request did not carry is a new session worth registering.
-            if ((await readSessionToken(ctx)) === issued.session.token) return;
+            // `newSession` is also set when the request refreshes its own session or sets one
+            // it did not create. Only a session created in this request is offered DBSC.
+            if (!createdSessions.get(ctx.context)?.has(issued.session.token)) return;
             if (!(await config.enabled())) return;
+            // `admin()` marks an impersonation session with the admin's user id. The browser
+            // keeps one DBSC session per site and identifier, so registering it would replace
+            // the admin's own, and `admin_session` could no longer be proven.
+            if (issued.session.impersonatedBy) return;
             if (config.shouldRegister && !(await config.shouldRegister(ctx))) return;
 
             const challenge = await createDbscChallenge({
@@ -1371,6 +1438,20 @@ async function readSessionToken(ctx: HookContext): Promise<string | null> {
 }
 
 /**
+ * While an admin impersonates someone, `admin()` keeps the admin's own session token in
+ * this signed cookie as `<token>:<dont remember>`, and `/admin/stop-impersonating` swaps it
+ * back in as the session cookie.
+ */
+async function readAdminSession(
+  ctx: HookContext,
+): Promise<{ cookie: string; token: string } | null> {
+  const cookie = ctx.context.createAuthCookie("admin_session").name;
+  const value = await ctx.getSignedCookie(cookie, ctx.context.secret);
+  const token = typeof value === "string" ? value.split(":")[0] : undefined;
+  return token ? { cookie, token } : null;
+}
+
+/**
  * The session token in `Authorization: Bearer`, read the way the `bearer()` plugin reads
  * it, which turns it into the session cookie in its own hook. Not verified: here it can
  * only cause a refusal, so a bad signature counts the same as a good one.
@@ -1427,4 +1508,26 @@ function isOrigin(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The refresh initiator entry `value` was probably meant to be, or `undefined` when no
+ * guess fits. Browsers compare entries to the requesting page's host as a URL serializes
+ * it, and only `*` and a leading `*.` are wildcards (W3C DBSC §8.4), so an entry is
+ * valid exactly when this returns it unchanged.
+ */
+function refreshInitiatorFix(value: string): string | undefined {
+  const entry = value.trim();
+  if (entry === "*") return "*";
+  const wildcard = entry.startsWith("*");
+  const rest = wildcard ? entry.replace(/^\*\.?/, "") : entry;
+  let host: string;
+  try {
+    host = new URL(rest.includes("://") ? rest : `https://${rest}`).hostname;
+  } catch {
+    return undefined;
+  }
+  if (host === "") return undefined;
+  // `*.` only expands for domains, so an IP address can only be listed as itself.
+  return wildcard && !/^(\d+\.){3}\d+$|^\[/.test(host) ? `*.${host}` : host;
 }

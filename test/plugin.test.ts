@@ -6,7 +6,18 @@ import {
   getSessionFromCtx,
   sessionMiddleware,
 } from "better-auth/api";
-import { admin, bearer, jwt, multiSession, openAPI } from "better-auth/plugins";
+import {
+  admin,
+  anonymous,
+  bearer,
+  emailOTP,
+  jwt,
+  magicLink,
+  multiSession,
+  oneTimeToken,
+  openAPI,
+  twoFactor,
+} from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
 import { dbscClient } from "../src/client.ts";
@@ -592,6 +603,142 @@ const tokenOf = (browser: Browser) => decodeURIComponent(browser.cookies.get(SES
 const multiCookieOf = (browser: Browser) =>
   [...browser.cookies].find(([name]) => name.startsWith(`${SESSION_COOKIE}_multi-`))!;
 
+describe("which sessions are offered DBSC", () => {
+  const denyUnbound: DbscOptions = {
+    freshProof: { paths: { "/update-user": { unbound: "deny" } } },
+  };
+
+  /** The thief has no binding to answer `unbound: "deny"` with, and the owner keeps the session. */
+  async function expectThiefStillDenied(thief: Browser, owner: Browser) {
+    const denied = await thief.post("/update-user", { name: "thief was here" });
+    expect(denied.status).toBe(403);
+    expect((await denied.json()).code).toBe("DBSC_BINDING_REQUIRED");
+    expect(await owner.status()).toBe("unbound");
+  }
+
+  it("does not offer DBSC for a copied session that multiSession() switches to", async () => {
+    const { auth } = await createTestAuth(denyUnbound, { plugins: [multiSession()] });
+    const owner = new Browser(auth); // a browser without DBSC, so its session stays unbound
+    await owner.signUp();
+    const sessionToken = tokenOf(owner).split(".")[0]!;
+    const thief = new Browser(auth);
+    // A signed cookie's MAC covers its value, not its name, so the copied session cookie
+    // works unchanged as a `_multi-` cookie.
+    thief.cookies.set(
+      `${SESSION_COOKIE}_multi-${sessionToken.toLowerCase()}`,
+      owner.cookies.get(SESSION_COOKIE)!,
+    );
+
+    const switched = await thief.post("/multi-session/set-active", { sessionToken });
+    expect(switched.status).toBe(200);
+    expect(switched.headers.get("secure-session-registration")).toBeNull();
+    expect(switched.headers.get("sec-session-registration")).toBeNull();
+    await expectThiefStillDenied(thief, owner);
+  });
+
+  it("does not offer DBSC for a copied session that a one-time token hands over", async () => {
+    const { auth } = await createTestAuth(denyUnbound, { plugins: [oneTimeToken()] });
+    const owner = new Browser(auth);
+    await owner.signUp();
+    const thief = new Browser(auth);
+    thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+    const { token } = await (await thief.fetch("/one-time-token/generate")).json();
+    thief.cookies.clear();
+
+    const verified = await thief.post("/one-time-token/verify", { token });
+    expect(verified.status).toBe(200);
+    expect(verified.headers.get("secure-session-registration")).toBeNull();
+    expect(verified.headers.get("sec-session-registration")).toBeNull();
+    await expectThiefStillDenied(thief, owner);
+  });
+
+  it("offers DBSC through auth.api only for a session the call created", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [multiSession()] });
+    const email = `user-${crypto.randomUUID()}@example.com`;
+    await new Browser(auth).signUp(email);
+
+    const signIn = await auth.api.signInEmail({
+      body: { email, password: "correct-horse-battery" },
+      returnHeaders: true,
+    });
+    expect(signIn.headers.get("secure-session-registration")).not.toBeNull();
+
+    const multi = signIn.headers
+      .getSetCookie()
+      .map((line) => line.split(";")[0]!)
+      .find((pair) => pair.startsWith(`${SESSION_COOKIE}_multi-`))!;
+    // Plugins passed to `createTestAuth` don't reach the type of `auth.api`.
+    const api = auth.api as typeof auth.api & {
+      setActiveSession: (input: object) => Promise<{
+        headers: Headers;
+        response: { session: { token: string } } | null;
+      }>;
+    };
+    const switched = await api.setActiveSession({
+      body: { sessionToken: signIn.response.token },
+      headers: new Headers({ cookie: multi }),
+      returnHeaders: true,
+    });
+    expect(switched.response?.session.token).toBe(signIn.response.token);
+    expect(switched.headers.get("secure-session-registration")).toBeNull();
+  });
+
+  /** Each signs a new browser in a different way, and returns the response that did it. */
+  const signIns: Record<string, () => Promise<{ browser: Browser; response: Response }>> = {
+    "a magic link": async () => {
+      let token = "";
+      const sendMagicLink = async (data: { token: string }) => void (token = data.token);
+      const { auth } = await createTestAuth({}, { plugins: [magicLink({ sendMagicLink })] });
+      const browser = new Browser(auth);
+      await browser.post("/sign-in/magic-link", { email: "magic@example.com" });
+      const response = await browser.fetch(`/magic-link/verify?token=${token}`);
+      return { browser, response };
+    },
+    "an email OTP": async () => {
+      let otp = "";
+      const sendVerificationOTP = async (data: { otp: string }) => void (otp = data.otp);
+      const { auth } = await createTestAuth({}, { plugins: [emailOTP({ sendVerificationOTP })] });
+      const browser = new Browser(auth);
+      const email = "otp@example.com";
+      await browser.post("/email-otp/send-verification-otp", { email, type: "sign-in" });
+      const response = await browser.post("/sign-in/email-otp", { email, otp });
+      return { browser, response };
+    },
+    "an anonymous sign-in": async () => {
+      const { auth } = await createTestAuth({}, { plugins: [anonymous()] });
+      const browser = new Browser(auth);
+      return { browser, response: await browser.post("/sign-in/anonymous", {}) };
+    },
+    "a second factor": async () => {
+      let otp = "";
+      const sendOTP = async (data: { otp: string }) => void (otp = data.otp);
+      const { auth } = await createTestAuth(
+        {},
+        { plugins: [twoFactor({ skipVerificationOnEnable: true, otpOptions: { sendOTP } })] },
+      );
+      const browser = new Browser(auth);
+      const email = "two-factor@example.com";
+      await browser.signUp(email);
+      await browser.post("/two-factor/enable", { password: "correct-horse-battery" });
+      browser.cookies.clear();
+      expect((await (await browser.signIn(email)).json()).twoFactorRedirect).toBe(true);
+      await browser.post("/two-factor/send-otp", {});
+      const response = await browser.post("/two-factor/verify-otp", { code: otp });
+      return { browser, response };
+    },
+  };
+
+  it.each(Object.entries(signIns))("offers DBSC for a session created by %s", async (_, signIn) => {
+    const { browser, response } = await signIn();
+    expect(response.status).toBe(200);
+    const offered = response.headers.get("secure-session-registration");
+    const device = await Device.create();
+    const register = await browser.register(await device.registrationProof(challengeFrom(offered)));
+    expect(register.status).toBe(200);
+    expect(await browser.status()).toBe("bound");
+  });
+});
+
 describe("DBSC helper authentication", () => {
   it.each([
     ["disabled", [], false],
@@ -743,14 +890,18 @@ for (const dbscLast of [false, true]) {
       expect((await browser.post("/multi-session/set-active", { sessionToken })).status).toBe(200);
     });
 
-    /** A bound admin impersonating a plain user: the jar holds both sessions. */
+    /**
+     * A bound admin impersonating a plain user: the jar holds both sessions. Like Chrome,
+     * the browser answers any registration the response offers. It does that with a new
+     * key under the same session identifier, so the new DBSC session replaces the admin's.
+     */
     const impersonating = async (pluginOptions: DbscOptions = {}) => {
-      const { auth, database } = await createTestAuth(
+      const { auth, database, clock } = await createTestAuth(
         pluginOptions,
         { plugins: [admin()] },
         { dbscLast },
       );
-      const { browser: adminBrowser } = await signUpAndBind(auth);
+      const { browser: adminBrowser, device } = await signUpAndBind(auth);
       const adminSession = await adminBrowser.getSession();
       database
         .prepare('update "user" set "role" = ? where "id" = ?')
@@ -760,8 +911,78 @@ for (const dbscLast of [false, true]) {
       const userId = (await target.getSession())!.user.id;
       const response = await adminBrowser.post("/admin/impersonate-user", { userId });
       expect(response.status).toBe(200);
-      return { auth, adminBrowser, adminSession: adminSession! };
+      const offered = response.headers.get("secure-session-registration");
+      if (offered) {
+        const key = await Device.create();
+        await adminBrowser.register(await key.registrationProof(challengeFrom(offered)));
+      }
+      return { auth, clock, adminBrowser, device, response, adminSession: adminSession! };
     };
+
+    it("does not offer DBSC for an impersonation session", async () => {
+      const { response } = await impersonating();
+      expect(response.headers.get("secure-session-registration")).toBeNull();
+      expect(response.headers.get("sec-session-registration")).toBeNull();
+    });
+
+    it("reports nothing while a bound admin impersonates", async () => {
+      const events: DbscEvent[] = [];
+      const { adminBrowser, adminSession } = await impersonating({
+        onEvent: (event) => void events.push(event),
+      });
+      for (let i = 0; i < 3; i++) {
+        const session = await adminBrowser.getSession();
+        expect(session?.session.impersonatedBy).toBe(adminSession.user.id);
+      }
+      expect(events.filter(({ type }) => type === "credential_missing")).toEqual([]);
+      // The impersonation session stays plain, and the admin's own stays bound.
+      expect(await adminBrowser.status()).toBe("unbound");
+    });
+
+    it("keeps refreshing the bound admin's session while they impersonate", async () => {
+      const events: DbscEvent[] = [];
+      const { clock, adminBrowser, device, adminSession } = await impersonating({
+        onEvent: (event) => void events.push(event),
+      });
+      // The bound cookie lapses mid-impersonation, and Chrome refreshes with the admin's key.
+      clock.advance(301);
+      const challenged = await adminBrowser.refresh();
+      expect(challenged.status).toBe(403);
+      const challenge = challengeFrom(challenged.headers.get("secure-session-challenge"));
+      expect((await adminBrowser.refresh(await device.refreshProof(challenge))).status).toBe(200);
+      expect(events).toContainEqual({
+        type: "refreshed",
+        sessionId: adminSession.session.id,
+        userId: adminSession.user.id,
+      });
+
+      expect((await adminBrowser.getSession())?.session.impersonatedBy).toBe(adminSession.user.id);
+      expect(events.filter(({ type }) => type === "credential_missing")).toEqual([]);
+      const stop = await adminBrowser.post("/admin/stop-impersonating", {});
+      expect(stop.status).toBe(200);
+      expect(await adminBrowser.status()).toBe("bound");
+    });
+
+    it("does not refresh a bound admin's session for a copied admin_session cookie", async () => {
+      const events: DbscEvent[] = [];
+      const { auth, adminSession, adminBrowser } = await impersonating({
+        onEvent: (event) => void events.push(event),
+      });
+      const thief = new Browser(auth);
+      for (const [name, value] of adminBrowser.cookies) {
+        if (name === SESSION_COOKIE || name.endsWith("admin_session"))
+          thief.cookies.set(name, value);
+      }
+      const challenged = await thief.refresh();
+      const challenge = challengeFrom(challenged.headers.get("secure-session-challenge"));
+      const thiefKey = await Device.create();
+      expect((await thief.refresh(await thiefKey.refreshProof(challenge))).status).toBe(403);
+      expect(thief.cookies.has(BOUND_COOKIE)).toBe(false);
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "proof_rejected", sessionId: adminSession.session.id }),
+      );
+      expect((await thief.post("/admin/stop-impersonating", {})).status).not.toBe(200);
+    });
 
     it("does not leak a bound admin session through a copied admin_session cookie", async () => {
       const events: Record<string, unknown>[] = [];
@@ -793,6 +1014,7 @@ for (const dbscLast of [false, true]) {
       expect(stop.status).toBe(200);
       expect((await stop.json()).user.id).toBe(adminSession.user.id);
       expect((await adminBrowser.getSession())?.session.id).toBe(adminSession.session.id);
+      expect(await adminBrowser.status()).toBe("bound");
     });
 
     it("does not mint a jwt() token from a copied cookie", async () => {
@@ -1825,6 +2047,73 @@ describe("options", () => {
     expect(() =>
       resolveDbscOptions({ enforcement: { enabled: false }, freshProof: { paths: [] } }),
     ).not.toThrow();
+  });
+
+  // Browsers match each entry against the requesting page's serialized host (W3C DBSC
+  // §8.4), so these never match anything.
+  it("refuses refresh initiators no host can match and names the fix", () => {
+    expect(() =>
+      resolveDbscOptions({
+        rateLimit: { max: 0 },
+        advanced: {
+          allowedRefreshInitiators: [
+            "https://idp.example.com",
+            "idp.example.com:8443",
+            "idp.example.com/login",
+            "IdP.Example.com",
+            " idp.example.com",
+            "bücher.example",
+            "127.1",
+            "*example.com",
+            "*.127.0.0.1",
+            "",
+            "*.",
+            42 as unknown as string,
+          ],
+        },
+      }),
+    ).toThrowErrorMatchingInlineSnapshot(`
+      [BetterAuthError: Invalid dbsc() options:
+        - \`rateLimit.max\` must be a positive integer.
+        - \`advanced.allowedRefreshInitiators\` entry \`https://idp.example.com\` never matches a host. Use \`idp.example.com\`, not \`https://idp.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`idp.example.com:8443\` never matches a host. Use \`idp.example.com\`, not \`idp.example.com:8443\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`idp.example.com/login\` never matches a host. Use \`idp.example.com\`, not \`idp.example.com/login\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`IdP.Example.com\` never matches a host. Use \`idp.example.com\`, not \`IdP.Example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \` idp.example.com\` never matches a host. Use \`idp.example.com\`, not \` idp.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`bücher.example\` never matches a host. Use \`xn--bcher-kva.example\`, not \`bücher.example\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`127.1\` never matches a host. Use \`127.0.0.1\`, not \`127.1\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`*example.com\` never matches a host. Use \`*.example.com\`, not \`*example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`*.127.0.0.1\` never matches a host. Use \`127.0.0.1\`, not \`*.127.0.0.1\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`""\` never matches a host. Use \`*\`, a host such as \`idp.example.com\`, or \`*.\` and a host, such as \`*.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`*.\` never matches a host. Use \`*\`, a host such as \`idp.example.com\`, or \`*.\` and a host, such as \`*.example.com\`.
+        - \`advanced.allowedRefreshInitiators\` entry \`42\` never matches a host. Use \`*\`, a host such as \`idp.example.com\`, or \`*.\` and a host, such as \`*.example.com\`.]
+    `);
+  });
+
+  it("accepts every refresh initiator a host can match and sends it unchanged", async () => {
+    const allowedRefreshInitiators = [
+      "*",
+      "idp.example.com",
+      "*.example.com",
+      "localhost",
+      "127.0.0.1",
+      "[::1]",
+      "xn--bcher-kva.example",
+    ];
+    expect(
+      resolveDbscOptions({ advanced: { allowedRefreshInitiators } }).advanced
+        .allowedRefreshInitiators,
+    ).toEqual(allowedRefreshInitiators);
+    expect(resolveDbscOptions().advanced.allowedRefreshInitiators).toEqual(["*"]);
+    expect(
+      resolveDbscOptions({ advanced: { allowedRefreshInitiators: [] } }).advanced
+        .allowedRefreshInitiators,
+    ).toEqual([]);
+
+    const { auth } = await createTestAuth({ advanced: { allowedRefreshInitiators } });
+    const { register } = await signUpAndBind(auth);
+    expect(register.status).toBe(200);
+    expect((await register.json()).allowed_refresh_initiators).toEqual(allowedRefreshInitiators);
   });
 });
 
