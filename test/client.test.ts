@@ -54,6 +54,10 @@ const otherAnswers: [string, () => Response][] = [
 ];
 
 describe("dbscClient", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   const authClient = (fetch: ReturnType<typeof serverAnswering>["fetch"]) =>
     createAuthClient({
       baseURL: BASE,
@@ -101,6 +105,24 @@ describe("dbscClient", () => {
 
     expect(error).toMatchObject({ status: 403, code: FRESH_PROOF_REQUIRED.code });
     expect(server.sent).toHaveLength(1);
+  });
+
+  it("works where the runtime has no ReadableStream global, such as React Native", async () => {
+    // Node's own Request needs the global, so this server only counts and answers.
+    const answers = [Response.json({ status: true }), refusal(), Response.json({ status: true })];
+    let sent = 0;
+    const client = authClient(async () => (sent++, answers.shift()!));
+    vi.stubGlobal("ReadableStream", undefined);
+
+    expect(await client.updateUser({ name: "New Name" })).toEqual({
+      data: { status: true },
+      error: null,
+    });
+    expect(await client.updateUser({ name: "New Name" })).toEqual({
+      data: { status: true },
+      error: null,
+    });
+    expect(sent).toBe(3);
   });
 });
 

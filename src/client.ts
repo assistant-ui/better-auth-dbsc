@@ -28,6 +28,13 @@ async function needsFreshProof(response: Response): Promise<boolean> {
 }
 
 /**
+ * Whether `body` is a stream, which can be sent only once. React Native has no
+ * `ReadableStream` global.
+ */
+const isStream = (body: unknown) =>
+  typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
+
+/**
  * Sends a Better Auth call once more when it is refused for a fresh proof. The second
  * answer goes to the caller as it is.
  */
@@ -36,8 +43,7 @@ const freshProofRetry: FetchPlugin = {
   name: "DBSC fresh proof",
   hooks: {
     async onResponse({ request, response }) {
-      // A stream body has been sent and can't be sent again.
-      if (request.body instanceof ReadableStream || !(await needsFreshProof(response))) return;
+      if (!(await needsFreshProof(response)) || isStream(request.body)) return;
       // The call better-fetch made: same URL, method, headers, body, and signal.
       return (request.customFetchImpl ?? fetch)(request.url, request);
     },
@@ -77,7 +83,6 @@ export async function fetchWithFreshProof(
   // A Request's body can be read once, so the retry gets a copy made before the first send.
   const again = input instanceof Request ? input.clone() : input;
   const response = await fetch(input, init);
-  // A stream body has been sent and can't be sent again.
-  if (init?.body instanceof ReadableStream || !(await needsFreshProof(response))) return response;
+  if (!(await needsFreshProof(response)) || isStream(init?.body)) return response;
   return fetch(again, init);
 }
