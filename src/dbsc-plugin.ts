@@ -497,6 +497,15 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   const releasing = new WeakSet<object>();
 
   /**
+   * Tokens of the sessions created in each request, keyed by its `ctx.context`, which
+   * Better Auth's session `create.after` hook and the endpoint's after hooks share. Only
+   * these are offered DBSC. A request can also set a session it did not create, such as
+   * `multiSession()`'s set-active or `oneTimeToken()`'s verify, and offering that one
+   * would let a copied cookie bind the owner's session to the thief's key.
+   */
+  const createdSessions = new WeakMap<object, Set<string>>();
+
+  /**
    * Requests that answered a `freshProof` path. An endpoint dispatched inside the same
    * request (the OAuth provider's consent re-enters `/oauth2/authorize` this way) is not
    * challenged again: the answer was spent on the outer one, so it could never pass.
@@ -859,6 +868,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
         options: {
           databaseHooks: {
             session: {
+              create: {
+                async after(session: Session, endpoint) {
+                  if (!endpoint) return;
+                  const tokens = createdSessions.get(endpoint.context) ?? new Set<string>();
+                  createdSessions.set(endpoint.context, tokens.add(session.token));
+                },
+              },
               delete: {
                 async before(session: Session) {
                   // Only worth a read when someone listens for `released`.
@@ -1252,9 +1268,9 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             }
             const issued = ctx.context.newSession;
             if (!issued) return;
-            // `newSession` is also set when an existing session is refreshed. Only a token
-            // the request did not carry is a new session worth registering.
-            if ((await readSessionToken(ctx)) === issued.session.token) return;
+            // `newSession` is also set when the request refreshes its own session or sets one
+            // it did not create. Only a session created in this request is offered DBSC.
+            if (!createdSessions.get(ctx.context)?.has(issued.session.token)) return;
             if (!(await config.enabled())) return;
             if (config.shouldRegister && !(await config.shouldRegister(ctx))) return;
 
