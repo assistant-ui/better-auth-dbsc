@@ -259,9 +259,17 @@ export interface DbscOptions {
      */
     sessionIdentifier?: string;
     /**
-     * Origins whose requests may make the browser refresh. `["*"]` lets a link or
-     * redirect from any site (an OAuth provider, another app) arrive with a fresh bound
-     * cookie instead of reading as signed out. Pass `[]` for same-site only.
+     * Hosts whose pages may make the browser refresh, besides the session's own origin
+     * (or its site, with `scope.includeSite`). Browsers compare each entry to the
+     * requesting page's host (W3C DBSC §8.4): `*` matches any host, `*.example.com`
+     * matches subdomains of `example.com` but not `example.com` itself, and any other
+     * entry must equal the host, lowercase, with no scheme, port, or path. Write
+     * `idp.example.com`, not `https://idp.example.com`; an entry no host can match is a
+     * startup error.
+     *
+     * `["*"]` lets a link or redirect from any site (an OAuth provider, another app)
+     * arrive with a fresh bound cookie instead of reading as signed out. `[]` adds no
+     * hosts.
      * @default ["*"]
      */
     allowedRefreshInitiators?: string[];
@@ -380,6 +388,24 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
   if (!/^[\x20-\x7e]+$/.test(sessionIdentifier)) {
     issues.push("`advanced.sessionIdentifier` must be non-empty printable ASCII.");
   }
+  const allowedRefreshInitiators = options.advanced?.allowedRefreshInitiators ?? ["*"];
+  if (!Array.isArray(allowedRefreshInitiators)) {
+    issues.push('`advanced.allowedRefreshInitiators` must be a list, such as `["*"]`.');
+  } else {
+    for (const entry of allowedRefreshInitiators) {
+      const fix = typeof entry === "string" ? refreshInitiatorFix(entry) : undefined;
+      if (fix === entry) continue;
+      const shown =
+        typeof entry === "string" && entry.trim() !== "" ? entry : JSON.stringify(entry);
+      issues.push(
+        `\`advanced.allowedRefreshInitiators\` entry \`${shown}\` never matches a host. ${
+          fix === undefined
+            ? "Use `*`, a host such as `idp.example.com`, or `*.` and a host, such as `*.example.com`."
+            : `Use \`${fix}\`, not \`${shown}\`.`
+        }`,
+      );
+    }
+  }
   const headers = options.advanced?.headers ?? "both";
   if (!["standard", "legacy", "both"].includes(headers)) {
     issues.push('`advanced.headers` must be "standard", "legacy", or "both".');
@@ -409,7 +435,7 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
     store: store === undefined ? undefined : typeof store === "function" ? store : () => store,
     advanced: {
       sessionIdentifier,
-      allowedRefreshInitiators: options.advanced?.allowedRefreshInitiators ?? ["*"],
+      allowedRefreshInitiators,
       headers,
     },
   };
@@ -497,6 +523,15 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * binding away with the session, so `after` can no longer tell whether there was one.
    */
   const releasing = new WeakSet<object>();
+
+  /**
+   * Tokens of the sessions created in each request, keyed by its `ctx.context`, which
+   * Better Auth's session `create.after` hook and the endpoint's after hooks share. Only
+   * these are offered DBSC. A request can also set a session it did not create, such as
+   * `multiSession()`'s set-active or `oneTimeToken()`'s verify, and offering that one
+   * would let a copied cookie bind the owner's session to the thief's key.
+   */
+  const createdSessions = new WeakMap<object, Set<string>>();
 
   /**
    * Requests that answered a `freshProof` path. An endpoint dispatched inside the same
@@ -884,6 +919,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
         options: {
           databaseHooks: {
             session: {
+              create: {
+                async after(session: Session, endpoint) {
+                  if (!endpoint) return;
+                  const tokens = createdSessions.get(endpoint.context) ?? new Set<string>();
+                  createdSessions.set(endpoint.context, tokens.add(session.token));
+                },
+              },
               delete: {
                 async before(session: Session) {
                   // Only worth a read when someone listens for `released`.
@@ -1273,9 +1315,9 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             }
             const issued = ctx.context.newSession;
             if (!issued) return;
-            // `newSession` is also set when an existing session is refreshed. Only a token
-            // the request did not carry is a new session worth registering.
-            if ((await readSessionToken(ctx)) === issued.session.token) return;
+            // `newSession` is also set when the request refreshes its own session or sets one
+            // it did not create. Only a session created in this request is offered DBSC.
+            if (!createdSessions.get(ctx.context)?.has(issued.session.token)) return;
             if (!(await config.enabled())) return;
             // `admin()` marks an impersonation session with the admin's user id. The browser
             // keeps one DBSC session per site and identifier, so registering it would replace
@@ -1428,4 +1470,26 @@ function isOrigin(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The refresh initiator entry `value` was probably meant to be, or `undefined` when no
+ * guess fits. Browsers compare entries to the requesting page's host as a URL serializes
+ * it, and only `*` and a leading `*.` are wildcards (W3C DBSC §8.4), so an entry is
+ * valid exactly when this returns it unchanged.
+ */
+function refreshInitiatorFix(value: string): string | undefined {
+  const entry = value.trim();
+  if (entry === "*") return "*";
+  const wildcard = entry.startsWith("*");
+  const rest = wildcard ? entry.replace(/^\*\.?/, "") : entry;
+  let host: string;
+  try {
+    host = new URL(rest.includes("://") ? rest : `https://${rest}`).hostname;
+  } catch {
+    return undefined;
+  }
+  if (host === "") return undefined;
+  // `*.` only expands for domains, so an IP address can only be listed as itself.
+  return wildcard && !/^(\d+\.){3}\d+$|^\[/.test(host) ? `*.${host}` : host;
 }
