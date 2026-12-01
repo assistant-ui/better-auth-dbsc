@@ -514,6 +514,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    */
   const answeredRequests = new WeakSet<Request>();
 
+  /**
+   * Requests already reported with enforcement off. Nothing is dropped there, so an endpoint
+   * dispatched inside the same request would report its cookies again.
+   */
+  const observedRequests = new WeakSet<Request>();
+
   const storeFor = (context: AuthContext): DbscStore =>
     config.store?.(context) ??
     createAdapterDbscStore(context.adapter as unknown as DbscStoreAdapter);
@@ -1223,6 +1229,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             // Rollout: report what enforcement would, and hand the endpoint the request as
             // it arrived. `freshProof` can't be set here: options refuse it.
             if (!config.enforcement.enabled) {
+              if (ctx.request && observedRequests.has(ctx.request)) return;
+              if (ctx.request) observedRequests.add(ctx.request);
               await inspect(ctx);
               return;
             }

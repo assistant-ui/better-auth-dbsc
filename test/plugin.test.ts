@@ -1187,6 +1187,37 @@ describe("enforcement off", () => {
     });
   });
 
+  it("reports a request once when an endpoint runs inside another, as enforcement does", async () => {
+    // The OAuth provider's consent endpoint re-enters `/oauth2/authorize` this way, with
+    // the same request. Enforcement drops the cookie before the inner one runs; this doesn't.
+    const inner = createAuthEndpoint("/inner", { method: "POST" }, (ctx) =>
+      ctx.json({ inner: true }),
+    );
+    const outer = createAuthEndpoint("/outer", { method: "POST" }, async (ctx) =>
+      dispatchAuthEndpoint(inner, {
+        ...ctx,
+        asResponse: false,
+        returnHeaders: false,
+        returnStatus: false,
+      } as never),
+    );
+    const nesting = { id: "nesting", endpoints: { inner, outer } } satisfies BetterAuthPlugin;
+    for (const enabled of [false, true]) {
+      const events: DbscEvent[] = [];
+      const { auth } = await createTestAuth(
+        { enforcement: { enabled }, onEvent: (event) => void events.push(event) },
+        { plugins: [nesting] },
+      );
+      const { browser: owner } = await signUpAndBind(auth);
+      const thief = new Browser(auth);
+      thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+      events.length = 0;
+      expect((await thief.post("/outer", {})).status).toBe(200);
+      expect(events.map(({ type }) => type)).toEqual(["credential_missing"]);
+    }
+  });
+
   it("leaves the session cookie cache to Better Auth", async () => {
     const revoked = async (enabled: boolean) => {
       const { auth } = await createTestAuth(
