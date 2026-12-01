@@ -600,7 +600,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * Returns the cookies to drop and the sessions an endpoint may act as.
    */
   async function gate(ctx: HookContext): Promise<{
-    drop: Set<string>;
+    drop: Map<string, Set<string>>;
     disableCookieCache: boolean;
     sessions: Exclude<SessionState, { kind: "none" | "unproven" }>[];
   }> {
@@ -625,6 +625,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     const adminToken = typeof adminValue === "string" ? adminValue.split(":")[0] : undefined;
     if (adminToken) carried.push({ via: "admin-session", token: adminToken, cookie: adminCookie });
 
+    // The reads above take the first copy of each name. `bearer()` keeps the last.
+    carried.push(...(await readRepeatedCarriers(ctx)));
     const states = new Map<string, Promise<SessionState>>();
     const stateOf = (token: string | null) => {
       if (!token) return Promise.resolve<SessionState>({ kind: "none" });
@@ -658,8 +660,21 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       }
     }
 
-    const drop = new Set(unproven.flatMap(({ cookie }) => (cookie ? [cookie] : [])));
-    const sessions = [cookieState, bearerState].filter(
+    // Only the copies naming an unproven session go, so the endpoint reads the first copy left.
+    const drop = new Map<string, Set<string>>();
+    for (const { cookie, token } of unproven) {
+      if (cookie) drop.set(cookie, (drop.get(cookie) ?? new Set<string>()).add(token));
+    }
+    const endpointToken =
+      drop.has(sessionCookie) && ctx.headers
+        ? await readFirstSignedCookie(
+            withoutCopies(ctx.headers, drop),
+            sessionCookie,
+            ctx.context.secret,
+          )
+        : cookieToken;
+    const endpointState = await stateOf(endpointToken);
+    const sessions = [endpointState, bearerState].filter(
       (state): state is Exclude<SessionState, { kind: "none" | "unproven" }> =>
         state.kind === "plain" || state.kind === "bound",
     );
@@ -667,7 +682,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     // rebuilds the Cookie header from the original request.
     const disableCookieCache =
       ctx.context.options.session?.cookieCache?.enabled === true &&
-      ((cookieToken !== null && cookieState.kind === "none") ||
+      ((endpointToken !== null && endpointState.kind === "none") ||
         (bearerToken !== null && bearerState.kind === "none"));
 
     // A token-less cached session can't be checked, so it fails. A server-side miss on the
@@ -678,7 +693,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       if (
         !state ||
         state.kind === "unproven" ||
-        (state.kind === "none" && cached === cookieToken)
+        (state.kind === "none" && cached === endpointToken)
       ) {
         ctx.context.session = null;
       }
@@ -686,15 +701,16 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
 
     // The endpoint gets the query flag. Hooks after this one read the cookies, so the cookie
     // cache goes from the request too.
-    const stale = new Set(drop);
+    const stale = new Set<string>();
     if (disableCookieCache) {
       const cacheCookie = ctx.context.authCookies.sessionData.name;
       for (const name of cookieNames(ctx.headers)) {
         if (name === cacheCookie || name.startsWith(`${cacheCookie}.`)) stale.add(name);
       }
     }
-    if (stale.size > 0 && ctx.headers instanceof Headers) {
-      ctx.headers.set("cookie", withoutCookies(ctx.headers, stale).get("cookie") ?? "");
+    if ((drop.size > 0 || stale.size > 0) && ctx.headers instanceof Headers) {
+      const kept = withoutCookies(withoutCopies(ctx.headers, drop), stale);
+      ctx.headers.set("cookie", kept.get("cookie") ?? "");
     }
     return {
       drop,
@@ -1246,7 +1262,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               drop.size > 0 || disableCookieCache
                 ? {
                     context: {
-                      ...(drop.size > 0 && { headers: withoutCookies(ctx.headers, drop) }),
+                      ...(drop.size > 0 && { headers: withoutCopies(ctx.headers, drop) }),
                       ...(disableCookieCache && {
                         query: { ...ctx.query, disableCookieCache: true },
                       }),
@@ -1414,6 +1430,119 @@ function withoutCookies(headers: Headers | undefined, names: Set<string>): Heade
     .filter((pair) => pair && !names.has(pair.slice(0, Math.max(0, pair.indexOf("="))).trim()));
   copy.set("cookie", kept.join("; "));
   return copy;
+}
+
+/**
+ * The session tokens in every copy of a carrier cookie whose name the `Cookie` header
+ * repeats: the session cookie, a `multiSession()` cookie, or `admin_session`. Readers
+ * disagree on which copy of a repeated name counts. better-call's `getSignedCookie`, which
+ * the gate and most endpoints use, reads the first. `bearer()` rebuilds the header with
+ * Better Auth's `parseCookies`, which keeps the last. So every copy is read here the way
+ * `getSignedCookie` reads the first. A name sent once has no copy beyond the one the gate
+ * has read already.
+ */
+async function readRepeatedCarriers(
+  ctx: HookContext,
+): Promise<{ via: DbscCarrier; token: string; cookie: string }[]> {
+  const sessionCookie = ctx.context.authCookies.sessionToken.name;
+  const adminCookie = ctx.context.createAuthCookie("admin_session").name;
+  const pairs = cookiePairs(ctx.headers);
+  const counts = new Map<string, number>();
+  for (const { name } of pairs) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const carried: { via: DbscCarrier; token: string; cookie: string }[] = [];
+  for (const { name, value } of pairs) {
+    if ((counts.get(name) ?? 0) < 2) continue;
+    let via: DbscCarrier;
+    if (name === sessionCookie) via = "cookie";
+    else if (name === adminCookie) via = "admin-session";
+    else if (name.includes("_multi-")) via = "multi-session";
+    else continue;
+    const signed = await readSignedValue(value, ctx.context.secret);
+    // `admin_session` holds `<token>:<dont remember>`.
+    const token = via === "admin-session" ? signed?.split(":")[0] : signed;
+    if (token) carried.push({ via, token, cookie: name });
+  }
+  return carried;
+}
+
+/**
+ * The session token in the first copy of the cookie `name`, read the way `getSignedCookie`
+ * reads it: a first copy whose signature fails names nothing, whatever the copies after it.
+ */
+async function readFirstSignedCookie(
+  headers: Headers,
+  name: string,
+  secret: string,
+): Promise<string | null> {
+  const first = cookiePairs(headers).find((pair) => pair.name === name);
+  return first ? readSignedValue(first.value, secret) : null;
+}
+
+/**
+ * A copy of `headers` without the cookie copies in `drop`, which maps a cookie name to the
+ * session tokens whose copies go. A copy goes when its value names one of them, signed or
+ * not (`admin_session` holds `<token>:<dont remember>`). The other copies of that name stay,
+ * so a browser's stale copy of a cookie under another Path or Domain costs only that copy.
+ */
+function withoutCopies(headers: Headers | undefined, drop: Map<string, Set<string>>): Headers {
+  const copy = new Headers(headers);
+  const kept = (copy.get("cookie") ?? "")
+    .split(";")
+    .map((pair) => pair.trim())
+    .filter((pair) => {
+      const eq = pair.indexOf("=");
+      const tokens = eq === -1 ? undefined : drop.get(pair.slice(0, eq).trim());
+      if (!tokens) return pair !== "";
+      const value = decodeCookieValue(pair.slice(eq + 1));
+      const dot = value.lastIndexOf(".");
+      const signed = dot < 1 ? value : value.slice(0, dot);
+      return ![...tokens].some((token) => signed === token || signed.startsWith(`${token}:`));
+    });
+  copy.set("cookie", kept.join("; "));
+  return copy;
+}
+
+/** The `name=value` pairs in the `Cookie` header, split the way better-call splits them. */
+function cookiePairs(headers: Headers | undefined): { name: string; value: string }[] {
+  return (headers?.get("cookie") ?? "").split(";").flatMap((pair) => {
+    const eq = pair.indexOf("=");
+    return eq === -1 ? [] : [{ name: pair.slice(0, eq).trim(), value: pair.slice(eq + 1) }];
+  });
+}
+
+/** A raw cookie value decoded the way better-call decodes it: trimmed, unquoted, URI-decoded. */
+function decodeCookieValue(raw: string): string {
+  const value = raw.trim();
+  return tryDecode(value.codePointAt(0) === 0x22 ? value.slice(1, -1) : value);
+}
+
+/**
+ * One raw cookie value read the way better-call's `getSignedCookie` reads it: decoded, then
+ * `<value>.<base64 HMAC-SHA-256 of value under the secret>`. Returns the value, or `null`
+ * when the signature doesn't verify. The signature is decoded with `atob`, as better-call
+ * does, which ignores the unused low bits of the last base64 character. Comparing signature
+ * strings instead would miss a copy spelled another way.
+ */
+async function readSignedValue(raw: string, secret: string): Promise<string | null> {
+  const value = decodeCookieValue(raw);
+  const dot = value.lastIndexOf(".");
+  const signature = value.slice(dot + 1);
+  if (dot < 1 || signature.length !== 44 || !signature.endsWith("=")) return null;
+  const signed = value.slice(0, dot);
+  const encoder = new TextEncoder();
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const mac = Uint8Array.from(atob(signature), (char) => char.charCodeAt(0));
+    return (await crypto.subtle.verify("HMAC", key, mac, encoder.encode(signed))) ? signed : null;
+  } catch {
+    return null;
+  }
 }
 
 function basePath(ctx: HookContext): string {
