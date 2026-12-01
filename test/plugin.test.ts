@@ -1066,14 +1066,18 @@ for (const dbscLast of [false, true]) {
       expect((await browser.post("/multi-session/set-active", { sessionToken })).status).toBe(200);
     });
 
-    /** A bound admin impersonating a plain user: the jar holds both sessions. */
+    /**
+     * A bound admin impersonating a plain user: the jar holds both sessions. Like Chrome,
+     * the browser answers any registration the response offers. It does that with a new
+     * key under the same session identifier, so the new DBSC session replaces the admin's.
+     */
     const impersonating = async (pluginOptions: DbscOptions = {}) => {
-      const { auth, database } = await createTestAuth(
+      const { auth, database, clock } = await createTestAuth(
         pluginOptions,
         { plugins: [admin()] },
         { dbscLast },
       );
-      const { browser: adminBrowser } = await signUpAndBind(auth);
+      const { browser: adminBrowser, device } = await signUpAndBind(auth);
       const adminSession = await adminBrowser.getSession();
       database
         .prepare('update "user" set "role" = ? where "id" = ?')
@@ -1083,8 +1087,78 @@ for (const dbscLast of [false, true]) {
       const userId = (await target.getSession())!.user.id;
       const response = await adminBrowser.post("/admin/impersonate-user", { userId });
       expect(response.status).toBe(200);
-      return { auth, adminBrowser, adminSession: adminSession! };
+      const offered = response.headers.get("secure-session-registration");
+      if (offered) {
+        const key = await Device.create();
+        await adminBrowser.register(await key.registrationProof(challengeFrom(offered)));
+      }
+      return { auth, clock, adminBrowser, device, response, adminSession: adminSession! };
     };
+
+    it("does not offer DBSC for an impersonation session", async () => {
+      const { response } = await impersonating();
+      expect(response.headers.get("secure-session-registration")).toBeNull();
+      expect(response.headers.get("sec-session-registration")).toBeNull();
+    });
+
+    it("reports nothing while a bound admin impersonates", async () => {
+      const events: DbscEvent[] = [];
+      const { adminBrowser, adminSession } = await impersonating({
+        onEvent: (event) => void events.push(event),
+      });
+      for (let i = 0; i < 3; i++) {
+        const session = await adminBrowser.getSession();
+        expect(session?.session.impersonatedBy).toBe(adminSession.user.id);
+      }
+      expect(events.filter(({ type }) => type === "credential_missing")).toEqual([]);
+      // The impersonation session stays plain, and the admin's own stays bound.
+      expect(await adminBrowser.status()).toBe("unbound");
+    });
+
+    it("keeps refreshing the bound admin's session while they impersonate", async () => {
+      const events: DbscEvent[] = [];
+      const { clock, adminBrowser, device, adminSession } = await impersonating({
+        onEvent: (event) => void events.push(event),
+      });
+      // The bound cookie lapses mid-impersonation, and Chrome refreshes with the admin's key.
+      clock.advance(301);
+      const challenged = await adminBrowser.refresh();
+      expect(challenged.status).toBe(403);
+      const challenge = challengeFrom(challenged.headers.get("secure-session-challenge"));
+      expect((await adminBrowser.refresh(await device.refreshProof(challenge))).status).toBe(200);
+      expect(events).toContainEqual({
+        type: "refreshed",
+        sessionId: adminSession.session.id,
+        userId: adminSession.user.id,
+      });
+
+      expect((await adminBrowser.getSession())?.session.impersonatedBy).toBe(adminSession.user.id);
+      expect(events.filter(({ type }) => type === "credential_missing")).toEqual([]);
+      const stop = await adminBrowser.post("/admin/stop-impersonating", {});
+      expect(stop.status).toBe(200);
+      expect(await adminBrowser.status()).toBe("bound");
+    });
+
+    it("does not refresh a bound admin's session for a copied admin_session cookie", async () => {
+      const events: DbscEvent[] = [];
+      const { auth, adminSession, adminBrowser } = await impersonating({
+        onEvent: (event) => void events.push(event),
+      });
+      const thief = new Browser(auth);
+      for (const [name, value] of adminBrowser.cookies) {
+        if (name === SESSION_COOKIE || name.endsWith("admin_session"))
+          thief.cookies.set(name, value);
+      }
+      const challenged = await thief.refresh();
+      const challenge = challengeFrom(challenged.headers.get("secure-session-challenge"));
+      const thiefKey = await Device.create();
+      expect((await thief.refresh(await thiefKey.refreshProof(challenge))).status).toBe(403);
+      expect(thief.cookies.has(BOUND_COOKIE)).toBe(false);
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "proof_rejected", sessionId: adminSession.session.id }),
+      );
+      expect((await thief.post("/admin/stop-impersonating", {})).status).not.toBe(200);
+    });
 
     it("does not leak a bound admin session through a copied admin_session cookie", async () => {
       const events: Record<string, unknown>[] = [];
@@ -1116,6 +1190,7 @@ for (const dbscLast of [false, true]) {
       expect(stop.status).toBe(200);
       expect((await stop.json()).user.id).toBe(adminSession.user.id);
       expect((await adminBrowser.getSession())?.session.id).toBe(adminSession.session.id);
+      expect(await adminBrowser.status()).toBe("bound");
     });
 
     it("does not mint a jwt() token from a copied cookie", async () => {

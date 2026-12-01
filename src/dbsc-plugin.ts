@@ -99,7 +99,9 @@ export type DbscEvent =
   | { type: "proof_rejected"; sessionId: string; userId: string; reason: string }
   /**
    * A bound session arrived without a live bound cookie and was treated as signed out.
-   * Expected now and then from a real browser; a burst of them is a copied cookie.
+   * Expected now and then from a real browser. A burst `via` `cookie`, `bearer`, or
+   * `admin-session` points to a copied cookie. `multi-session` also comes on every request
+   * from a browser with several accounts bound through `multiSession()`.
    */
   | {
       type: "credential_missing";
@@ -627,13 +629,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       if (typeof token === "string" && token)
         carried.push({ via: "multi-session", token, cookie: name });
     }
-    // While an admin impersonates someone, `admin()` keeps the admin's own session token
-    // in this signed cookie as `<token>:<dont remember>`, and `/admin/stop-impersonating`
-    // swaps it back in as the session cookie.
-    const adminCookie = ctx.context.createAuthCookie("admin_session").name;
-    const adminValue = await ctx.getSignedCookie(adminCookie, ctx.context.secret);
-    const adminToken = typeof adminValue === "string" ? adminValue.split(":")[0] : undefined;
-    if (adminToken) carried.push({ via: "admin-session", token: adminToken, cookie: adminCookie });
+    const adminSession = await readAdminSession(ctx);
+    if (adminSession) carried.push({ via: "admin-session", ...adminSession });
 
     const states = new Map<string, Promise<SessionState>>();
     const stateOf = (token: string | null) => {
@@ -863,6 +860,34 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     ctx.setCookie(bound.name, "", { ...bound.attributes, maxAge: 0 });
     await emit(ctx, { type: "terminated", reason });
     return ctx.json(DBSC_TERMINATE);
+  }
+
+  /**
+   * The bound session a refresh is for: the session cookie's. While an admin impersonates
+   * someone, that cookie holds the impersonation session, which is never offered DBSC, and
+   * the browser still refreshes the admin's own, kept in `admin_session`. Either way the
+   * proof must come from that session's key.
+   */
+  async function refreshTarget(ctx: HookContext) {
+    const live = async (token: string | null | undefined) => {
+      const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
+      return found && new Date(found.session.expiresAt).getTime() > config.now() ? found : null;
+    };
+    const store = storeFor(ctx.context);
+    const token = await readSessionToken(ctx);
+    const found = await live(token);
+    if (!token || !found) return "no_session" as const;
+    const binding = await store.find(found.session.id);
+    if (binding) return { token, found, binding };
+
+    const impersonator: unknown = found.session.impersonatedBy;
+    const admin = impersonator ? await readAdminSession(ctx) : null;
+    const adminFound = await live(admin?.token);
+    if (!admin || !adminFound || adminFound.session.userId !== impersonator)
+      return "not_bound" as const;
+    const adminBinding = await store.find(adminFound.session.id);
+    if (!adminBinding) return "not_bound" as const;
+    return { token: admin.token, found: adminFound, binding: adminBinding };
   }
 
   function appOrigin(ctx: HookContext): string {
@@ -1102,14 +1127,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           if (parseSfString(claimedId) !== config.advanced.sessionIdentifier)
             return terminate(ctx, "other_identifier");
 
-          const token = await readSessionToken(ctx);
-          const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
-          if (!token || !found || new Date(found.session.expiresAt).getTime() <= config.now()) {
-            return terminate(ctx, "no_session");
-          }
+          const target = await refreshTarget(ctx);
+          if (typeof target === "string") return terminate(ctx, target);
+          const { token, found, binding } = target;
           const store = storeFor(ctx.context);
-          const binding = await store.find(found.session.id);
-          if (!binding) return terminate(ctx, "not_bound");
 
           const askAgain = async (reason: "missing_proof" | "stale_challenge" | "replayed") => {
             await emit(ctx, { type: "refresh_challenged", ...ids(found.session), reason });
@@ -1325,6 +1346,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             // A session that replaces one the request couldn't prove bound stays unbound.
             if (replacedUnproven.get(ctx.context)?.has(issued.session.userId)) return;
             if (!(await config.enabled())) return;
+            // `admin()` marks an impersonation session with the admin's user id. The browser
+            // keeps one DBSC session per site and identifier, so registering it would replace
+            // the admin's own, and `admin_session` could no longer be proven.
+            if (issued.session.impersonatedBy) return;
             if (config.shouldRegister && !(await config.shouldRegister(ctx))) return;
 
             const challenge = await createDbscChallenge({
@@ -1399,6 +1424,20 @@ async function readSessionToken(ctx: HookContext): Promise<string | null> {
     ctx.context.secret,
   );
   return typeof token === "string" && token ? token : null;
+}
+
+/**
+ * While an admin impersonates someone, `admin()` keeps the admin's own session token in
+ * this signed cookie as `<token>:<dont remember>`, and `/admin/stop-impersonating` swaps it
+ * back in as the session cookie.
+ */
+async function readAdminSession(
+  ctx: HookContext,
+): Promise<{ cookie: string; token: string } | null> {
+  const cookie = ctx.context.createAuthCookie("admin_session").name;
+  const value = await ctx.getSignedCookie(cookie, ctx.context.secret);
+  const token = typeof value === "string" ? value.split(":")[0] : undefined;
+  return token ? { cookie, token } : null;
 }
 
 /**
