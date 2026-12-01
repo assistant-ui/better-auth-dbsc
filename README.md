@@ -53,6 +53,8 @@ POST /api/auth/dbsc/refresh    Secure-Session-Response: <JWT, jti=c3>
 
 Only a session the request created is offered registration: sign-up, and sign-in by any method, a second factor included. A request that sets a session it didn't create gets no offer. That covers `multiSession()`'s `/multi-session/set-active` and `oneTimeToken()`'s `/one-time-token/verify`, which a copied cookie can reach, so offering them would let a thief bind the owner's session to the thief's key.
 
+Some endpoints replace the session they're called with: `twoFactor()`'s enable, disable, and TOTP enrollment through `/two-factor/verify-totp`. With `allowPasswordless`, a user without a password needs nothing but the session cookie for those. So a session that replaces an unbound one stays unbound. It's offered registration only when the request carries a live bound cookie for the session it replaces.
+
 Challenges are stateless: an HMAC under your Better Auth secret, bound to the session token and to one purpose (`register` or `refresh`). Issuing one writes nothing. A refresh proof is spent with one atomic write after its signature verifies, so a replay loses and garbage spends nothing.
 
 Every request then goes through one check:
@@ -214,6 +216,8 @@ dbsc({
   },
 });
 ```
+
+With `twoFactor()`, list `/two-factor/enable` and `/two-factor/disable` too. Each replaces a bound session with one that's offered DBSC, so someone holding both cookies inside the bound-cookie window could bind the replacement to their own key and sign the owner out.
 
 On a bound session, the first attempt is refused with `403 DBSC_FRESH_PROOF_REQUIRED` and its bound cookie removed. The refusal comes before the endpoint runs, so nothing has changed yet. [`dbscClient()`](#client) sends the call once more. The browser sees the bound cookie gone, holds the request, refreshes with its key, and then sends it, and that retry passes once. A copied cookie can't answer, however fresh it is: the refresh writes the challenge's nonce into the new bound cookie, and only a cookie that names the challenge answers it. No clocks are compared, so instances whose clocks differ can't make an old cookie look newer. A thief's retry is refused like the first attempt.
 
@@ -427,6 +431,6 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 - **Paths outside `freshProof` stay exposed for up to `boundCookieMaxAge`.** Someone who copies both cookies can use them until the bound cookie expires.
 - **DBSC requests skip Better Auth's origin check.** The browser's registration and refresh requests aren't guaranteed to carry `Origin`. On those two endpoints the CSRF defense is the signed proof over a server challenge, and refresh also requires the `Sec-Secure-Session-Id` header, which a page can't send cross-site without a preflight.
 - **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on. Each `multiSession()` or `admin_session` cookie adds two more, and so does a session that an earlier hook cached from somewhere the request doesn't carry a session token, such as an API key.
-- **Only a session the request created is offered DBSC.** A session reached through `multiSession()`'s `/multi-session/set-active` or `oneTimeToken()`'s `/one-time-token/verify` stays unbound until the user signs in again in that browser.
+- **Only a session the request created is offered DBSC.** A session reached through `multiSession()`'s `/multi-session/set-active` or `oneTimeToken()`'s `/one-time-token/verify` stays unbound until the user signs in again in that browser. So does a session that replaces an unbound one, such as after `twoFactor()`'s enable or disable, or `/change-password` with `revokeOtherSessions`.
 - **The `authorization` registration parameter isn't sent.** `verifyRegistrationProof` checks it when you pass one.
 - **Only the SQLite migration is checked in.** Postgres and MySQL come from the Better Auth CLI and haven't been tested here.
