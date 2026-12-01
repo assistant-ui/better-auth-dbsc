@@ -1563,6 +1563,35 @@ describe("options", () => {
       }),
     ).toThrow("`freshProof.paths` entry `/admin/ban-user` is excluded by `enforcement.exclude`");
   });
+
+  it("refuses a path that needs a fresh proof while enforcement is off", () => {
+    expect(() =>
+      dbsc({
+        enforcement: { enabled: false },
+        freshProof: { paths: { "/delete-user": { unbound: "deny" } } },
+      }),
+    ).toThrowErrorMatchingInlineSnapshot(`
+      [BetterAuthError: Invalid dbsc() options:
+        - \`freshProof.paths\` is set while \`enforcement.enabled\` is \`false\`, which would skip every fresh proof. Turn \`enforcement.enabled\` on, or remove \`freshProof\`.]
+    `);
+    // Reported with every other problem.
+    expect(() =>
+      resolveDbscOptions({
+        boundCookieMaxAge: 0,
+        enforcement: { enabled: false, exclude: ["/update-user"] },
+        freshProof: { paths: ["/update-user"] },
+      }),
+    ).toThrowErrorMatchingInlineSnapshot(`
+      [BetterAuthError: Invalid dbsc() options:
+        - \`boundCookieMaxAge\` must be a positive integer.
+        - \`freshProof.paths\` entry \`/update-user\` is excluded by \`enforcement.exclude\`, which would skip its fresh proof. Remove it from one of them.
+        - \`freshProof.paths\` is set while \`enforcement.enabled\` is \`false\`, which would skip every fresh proof. Turn \`enforcement.enabled\` on, or remove \`freshProof\`.]
+    `);
+    // No path, nothing to skip.
+    expect(() =>
+      resolveDbscOptions({ enforcement: { enabled: false }, freshProof: { paths: [] } }),
+    ).not.toThrow();
+  });
 });
 
 describe("better auth conventions", () => {

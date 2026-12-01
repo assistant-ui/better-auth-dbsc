@@ -180,6 +180,7 @@ export interface DbscOptions {
   enforcement?: {
     /**
      * `false` binds sessions but never drops or refuses anything. For rollouts.
+     * `freshProof` needs it on: `dbsc()` refuses to start rather than skip its proofs.
      * @default true
      */
     enabled?: boolean;
@@ -359,6 +360,12 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
         `\`freshProof.paths\` entry \`${path}\` is excluded by \`enforcement.exclude\`, which would skip its fresh proof. Remove it from one of them.`,
       );
     }
+  }
+  // With enforcement off the gate refuses nothing, fresh proofs included.
+  if (!(options.enforcement?.enabled ?? true) && freshProofEntries.length > 0) {
+    issues.push(
+      "`freshProof.paths` is set while `enforcement.enabled` is `false`, which would skip every fresh proof. Turn `enforcement.enabled` on, or remove `freshProof`.",
+    );
   }
   const freshProofExpiresIn = options.freshProof?.expiresIn ?? 60;
   positiveInteger(freshProofExpiresIn, "freshProof.expiresIn");
