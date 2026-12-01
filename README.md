@@ -213,7 +213,7 @@ dbsc({
 });
 ```
 
-On a bound session, the first attempt is refused with `403 DBSC_FRESH_PROOF_REQUIRED` and its bound cookie removed. The browser refreshes with its key, and the retry passes once. A copied cookie can't answer, however fresh it is: the refresh writes the challenge's nonce into the new bound cookie, and only a cookie that names the challenge answers it. No clocks are compared, so instances whose clocks differ can't make an old cookie look newer.
+On a bound session, the first attempt is refused with `403 DBSC_FRESH_PROOF_REQUIRED` and its bound cookie removed. The refusal comes before the endpoint runs, so nothing has changed yet. [`dbscClient()`](#client) sends the call once more. The browser sees the bound cookie gone, holds the request, refreshes with its key, and then sends it, and that retry passes once. A copied cookie can't answer, however fresh it is: the refresh writes the challenge's nonce into the new bound cookie, and only a cookie that names the challenge answers it. No clocks are compared, so instances whose clocks differ can't make an old cookie look newer. A thief's retry is refused like the first attempt.
 
 A navigation (`Sec-Fetch-Mode: navigate`), such as a link to `/oauth2/authorize` or a form post, gets `307` back to the same URL instead, because the browser would show a JSON 403 to the user. The browser holds the redirected request, refreshes with its key, and follows it. A `307` keeps a form post's method and body.
 
@@ -224,9 +224,11 @@ An endpoint that another endpoint runs inside the same request is checked once. 
 - `"fresh-session"` passes them only while they're younger than Better Auth's `session.freshAge`, else `403 SESSION_NOT_FRESH`.
 - `"deny"` refuses them with `403 DBSC_BINDING_REQUIRED`.
 
-For your own routes, call the same check from server code:
+For your own routes, call the same check from server code, before the route changes anything:
 
 ```ts
+import { DBSC_ERROR_CODES } from "@assistant-ui/better-auth-dbsc";
+
 const { headers, response } = await auth.api.requireFreshProof({
   headers: request.headers,
   body: { action: "export-data" },
@@ -234,12 +236,24 @@ const { headers, response } = await auth.api.requireFreshProof({
 });
 
 if (response.state === "challenge") {
-  // Send `headers` back with a 403. The browser refreshes with its key; the retry answers.
-  return new Response(null, { status: 403, headers });
+  // `headers` removes the bound cookie, so the browser refreshes before the retry.
+  return Response.json(DBSC_ERROR_CODES.DBSC_FRESH_PROOF_REQUIRED, { status: 403, headers });
 }
 // "answered": bound, and proven since the challenge.
 // "unbound", "no-session", "off": apply your own policy.
 ```
+
+Then call the route with `fetchWithFreshProof`, which takes the same arguments as `fetch`:
+
+```ts
+import { fetchWithFreshProof } from "@assistant-ui/better-auth-dbsc/client";
+
+const response = await fetchWithFreshProof("/api/export", { method: "POST" });
+```
+
+It sends the request once more only when the answer is `403` with a JSON body whose `code` is `DBSC_FRESH_PROOF_REQUIRED`, and returns the second answer as it is. Every other answer comes back untouched, body unread. A `Request` is copied before the first send, so its body can go out again. A `ReadableStream` body can't be sent twice, so its refusal comes back as it is.
+
+A server action returns a value, not a response, so neither `dbscClient()` nor `fetchWithFreshProof` sees its refusal. Return the code from the action, with its cookies sent through your framework (the `nextCookies()` plugin in Next.js), and call the action once more on the client when the code comes back.
 
 `requireFreshProof` is server-only and has no HTTP route.
 
@@ -335,7 +349,7 @@ If sessions live only in `secondaryStorage`, the default store refuses to start,
 
 ## Client
 
-The browser drives DBSC by itself, so the client needs no code. The client plugin adds types, the error codes, and `getStatus`:
+The browser drives DBSC by itself. The client plugin adds types, the error codes, `getStatus`, and the [`freshProof`](#freshproof-sensitive-actions) retry:
 
 ```ts
 import { createAuthClient } from "better-auth/react";
@@ -344,6 +358,8 @@ import { dbscClient } from "@assistant-ui/better-auth-dbsc/client";
 export const authClient = createAuthClient({ plugins: [dbscClient()] });
 const { data } = await authClient.dbsc.getStatus(); // { state: "bound" | ... }
 ```
+
+With `dbscClient()` installed, any `authClient` call refused with `403 DBSC_FRESH_PROOF_REQUIRED`, such as `authClient.changeEmail()` on a `freshProof` path, is sent once more with the same method, headers, and body. The call returns the second answer, refusal or not. Other answers are untouched. `onResponse` hooks in `fetchOptions` run before the retry and see the first answer; `onSuccess` and `onError` see the second. For your own routes, use [`fetchWithFreshProof`](#freshproof-sensitive-actions).
 
 ## Building blocks
 

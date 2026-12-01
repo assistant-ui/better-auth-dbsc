@@ -64,10 +64,18 @@ export class Browser {
     return [...this.cookies].map(([name, value]) => `${name}=${value}`).join("; ");
   }
 
-  async fetch(path: string, init: RequestInit = {}): Promise<Response> {
-    const headers = new Headers(init.headers);
+  fetch(path: string, init: RequestInit = {}): Promise<Response> {
+    return this.send(new Request(`${BASE}${path}`, init));
+  }
+
+  /** Sends `request` with this jar's cookies to `handler`, and keeps the cookies it sets. */
+  async send(
+    request: Request,
+    handler: (request: Request) => Promise<Response> = this.auth.handler,
+  ): Promise<Response> {
+    const headers = new Headers(request.headers);
     if (this.cookies.size > 0 && !headers.has("cookie")) headers.set("cookie", this.cookieHeader);
-    const response = await this.auth.handler(new Request(`${BASE}${path}`, { ...init, headers }));
+    const response = await handler(new Request(request, { headers }));
     for (const line of response.headers.getSetCookie()) {
       const [pair = "", ...attributes] = line.split(";");
       const eq = pair.indexOf("=");
@@ -185,4 +193,28 @@ export async function refreshLikeChrome(browser: Browser, device: Device) {
   const challenged = await browser.refresh();
   const challenge = challengeFrom(challenged.headers.get("secure-session-challenge"));
   return browser.refresh(await device.refreshProof(challenge));
+}
+
+/**
+ * `fetch` from a page in Chrome with a bound session: a request that finds the bound
+ * cookie gone waits while the browser refreshes with its key, then goes out. Every
+ * request that reaches `handler` is copied into `sent`.
+ */
+export function pageFetch(
+  browser: Browser,
+  device: Device,
+  {
+    handler,
+    sent = [],
+  }: { handler?: (request: Request) => Promise<Response>; sent?: Request[] } = {},
+) {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init);
+    // Chrome sends the page's origin with a request that changes state.
+    if (!request.headers.has("origin")) request.headers.set("origin", ORIGIN);
+    // Chrome holds a request that would go out without the bound cookie.
+    if (!browser.cookies.has(BOUND_COOKIE)) await refreshLikeChrome(browser, device);
+    sent.push(request.clone());
+    return browser.send(request, handler);
+  };
 }
