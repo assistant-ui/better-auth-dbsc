@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import {
+  APIError,
   createAuthEndpoint,
   createAuthMiddleware,
   dispatchAuthEndpoint,
@@ -954,26 +955,33 @@ describe("which sessions are offered DBSC", () => {
     },
   );
 
-  // `/change-password` deletes the request's session inside a transaction.
-  it("offers DBSC for the session /change-password replaces only when it was bound", async () => {
-    const { auth } = await createTestAuth();
-    const body = {
-      currentPassword: "correct-horse-battery",
-      newPassword: "another-horse-battery",
-      revokeOtherSessions: true,
-    };
-    const plain = new Browser(auth);
-    await plain.signUp();
-    const fromPlain = await plain.post("/change-password", body);
-    expect(fromPlain.status).toBe(200);
-    expect(fromPlain.headers.get("secure-session-registration")).toBeNull();
+  // `/change-password` deletes the request's session inside a transaction. With `onEvent`,
+  // the delete hook also reads the binding there.
+  it.each<[string, DbscOptions]>([
+    ["", {}],
+    [", with onEvent", { onEvent: () => {} }],
+  ])(
+    "offers DBSC for the session /change-password replaces only when it was bound%s",
+    async (_, pluginOptions) => {
+      const { auth } = await createTestAuth(pluginOptions, cheapPasswords);
+      const body = {
+        currentPassword: "correct-horse-battery",
+        newPassword: "another-horse-battery",
+        revokeOtherSessions: true,
+      };
+      const plain = new Browser(auth);
+      await plain.signUp();
+      const fromPlain = await settled(plain.post("/change-password", body));
+      expect(fromPlain.status).toBe(200);
+      expect(fromPlain.headers.get("secure-session-registration")).toBeNull();
 
-    const { browser } = await signUpAndBind(auth);
-    const fromBound = await browser.post("/change-password", body);
-    expect(fromBound.status).toBe(200);
-    await bindFrom(browser, fromBound);
-    expect(await browser.status()).toBe("bound");
-  });
+      const { browser } = await signUpAndBind(auth);
+      const fromBound = await settled(browser.post("/change-password", body));
+      expect(fromBound.status).toBe(200);
+      await bindFrom(browser, fromBound);
+      expect(await browser.status()).toBe("bound");
+    },
+  );
 
   it.each(Object.entries(replacements))(
     "offers DBSC for a session that replaces a bound one: %s",
@@ -1000,6 +1008,36 @@ describe("which sessions are offered DBSC", () => {
     expect(await browser.status()).toBe("bound");
   });
 });
+
+/**
+ * `promise`, or a failure once it has been pending for `ms`. A request stuck on a database
+ * lock never settles, and this fails the test instead of leaving it waiting.
+ */
+async function settled<T>(promise: Promise<T>, ms = 3000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Still pending after ${ms} ms.`)), ms);
+  });
+  try {
+    return await Promise.race([promise, stuck]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Better Auth with passwords stored as they are, for tests that bound how long a request may
+ * take: on a loaded machine, scrypt alone can take seconds.
+ */
+const cheapPasswords = {
+  emailAndPassword: {
+    enabled: true,
+    password: {
+      hash: async (password: string) => password,
+      verify: async ({ hash, password }: { hash: string; password: string }) => hash === password,
+    },
+  },
+} satisfies Partial<BetterAuthOptions>;
 
 /** Registers a new device key from the offer in `response`, as Chrome would. */
 async function bindFrom(browser: Browser, response: Response) {
@@ -2540,6 +2578,9 @@ describe("freshProof unbound policies", () => {
     );
     const plain = new Browser(auth);
     await plain.signUp();
+    // Better Auth stamps `createdAt` with real time, not this clock, which stopped before
+    // sign-up. Start the clock there so a slow sign-up can't keep the session fresh.
+    clock.ms = new Date((await plain.getSession())!.session.createdAt as string).getTime();
     expect((await plain.post("/update-user", { name: "x" })).status).toBe(200);
     clock.advance(61);
     const stale = await plain.post("/update-user", { name: "x" });
@@ -2675,6 +2716,154 @@ describe("onEvent", () => {
     await plain.signUp();
     await plain.post("/sign-out", {});
     expect(released()).toHaveLength(2);
+  });
+
+  // Better Auth 1.7.8 and later delete these sessions inside a transaction, which holds the
+  // in-memory SQLite database's one connection until it commits.
+  const transactionalDeletes: Record<
+    string,
+    {
+      options: (inbox: string[]) => Partial<BetterAuthOptions>;
+      run: (user: {
+        owner: Browser;
+        guest: Browser;
+        email: string;
+        inbox: string[];
+      }) => Promise<Response>;
+    }
+  > = {
+    "/change-password": {
+      options: () => cheapPasswords,
+      run: ({ owner }) =>
+        owner.post("/change-password", {
+          currentPassword: "correct-horse-battery",
+          newPassword: "another-horse-battery",
+          revokeOtherSessions: true,
+        }),
+    },
+    "/reset-password": {
+      options: (inbox) => ({
+        emailAndPassword: {
+          ...cheapPasswords.emailAndPassword,
+          revokeSessionsOnPasswordReset: true,
+          sendResetPassword: async ({ token }) => void inbox.push(token),
+        },
+      }),
+      run: async ({ guest, email, inbox }) => {
+        expect((await guest.post("/request-password-reset", { email })).status).toBe(200);
+        return guest.post("/reset-password", {
+          token: inbox.at(-1),
+          newPassword: "another-horse-battery",
+        });
+      },
+    },
+    "/email-otp/reset-password": {
+      options: (inbox) => ({
+        emailAndPassword: {
+          ...cheapPasswords.emailAndPassword,
+          revokeSessionsOnPasswordReset: true,
+        },
+        plugins: [emailOTP({ sendVerificationOTP: async ({ otp }) => void inbox.push(otp) })],
+      }),
+      run: async ({ guest, email, inbox }) => {
+        expect((await guest.post("/email-otp/request-password-reset", { email })).status).toBe(200);
+        return guest.post("/email-otp/reset-password", {
+          email,
+          otp: inbox.at(-1),
+          password: "another-horse-battery",
+        });
+      },
+    },
+  };
+
+  it.each(Object.entries(transactionalDeletes))(
+    "reports released once %s commits, for the bound session only",
+    async (_, { options, run }) => {
+      const inbox: string[] = [];
+      const events: { event: DbscEvent; inTransaction: boolean }[] = [];
+      const { auth, database } = await createTestAuth(
+        { onEvent: (event) => void events.push({ event, inTransaction: database.isTransaction }) },
+        options(inbox),
+      );
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      const { browser: owner } = await signUpAndBind(auth, { email });
+      const bound = await owner.getSession();
+      const plain = new Browser(auth);
+      expect((await plain.signIn(email)).status).toBe(200);
+      expect(await plain.status()).toBe("unbound");
+
+      const response = await settled(run({ owner, guest: new Browser(auth), email, inbox }));
+      expect(response.status).toBe(200);
+      expect(await plain.getSession()).toBeNull();
+      expect(events.filter(({ event }) => event.type === "released")).toEqual([
+        {
+          event: { type: "released", sessionId: bound!.session.id, userId: bound!.user.id },
+          inTransaction: false,
+        },
+      ]);
+    },
+  );
+
+  it("reports nothing when the transaction that deleted a bound session rolls back", async () => {
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { onEvent: (event) => void events.push(event) },
+      {
+        ...cheapPasswords,
+        // `/change-password` deletes the sessions, then writes the password, which fails.
+        databaseHooks: {
+          account: {
+            update: {
+              before: async () => {
+                throw new APIError("BAD_REQUEST", { message: "Password changes are paused." });
+              },
+            },
+          },
+        },
+      },
+    );
+    const { browser } = await signUpAndBind(auth);
+
+    const refused = await settled(
+      browser.post("/change-password", {
+        currentPassword: "correct-horse-battery",
+        newPassword: "another-horse-battery",
+        revokeOtherSessions: true,
+      }),
+    );
+    expect(refused.status).toBe(400);
+    expect(await browser.status()).toBe("bound");
+    expect(events.map(({ type }) => type)).toEqual(["registered"]);
+  });
+
+  it("keeps serving other users while a transaction deletes sessions", async () => {
+    let enter!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    // Listed before dbsc(), so its delete hook runs first, inside the transaction.
+    const signal: BetterAuthPlugin = {
+      id: "signal",
+      init: () => ({
+        options: { databaseHooks: { session: { delete: { before: async () => enter() } } } },
+      }),
+    };
+    const { auth } = await createTestAuth(
+      { onEvent: () => {} },
+      { ...cheapPasswords, plugins: [signal] },
+      { dbscLast: true },
+    );
+    const owner = new Browser(auth);
+    await owner.signUp();
+    const other = new Browser(auth);
+    await other.signUp();
+
+    const changed = owner.post("/change-password", {
+      currentPassword: "correct-horse-battery",
+      newPassword: "another-horse-battery",
+      revokeOtherSessions: true,
+    });
+    await settled(entered);
+    expect((await settled(other.getSession()))?.user).toBeDefined();
+    expect((await settled(changed)).status).toBe(200);
   });
 
   it("reports released with a null ctx when a session ends outside a request", async () => {

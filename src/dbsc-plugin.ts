@@ -1,5 +1,5 @@
 import type { BetterAuthPlugin, InferOptionSchema, Session } from "better-auth";
-import { BASE_ERROR_CODES, BetterAuthError } from "better-auth";
+import { BASE_ERROR_CODES, BetterAuthError, getCurrentAdapter } from "better-auth";
 import { APIError, createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
 import { parseSetCookieHeader } from "better-auth/cookies";
 import { mergeSchema } from "better-auth/db";
@@ -577,9 +577,9 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    */
   const observedRequests = new WeakSet<Request>();
 
-  const storeFor = (context: AuthContext): DbscStore =>
-    config.store?.(context) ??
-    createAdapterDbscStore(context.adapter as unknown as DbscStoreAdapter);
+  /** The store. The default one reads through `adapter`, Better Auth's base adapter unless given. */
+  const storeFor = (context: AuthContext, adapter: object = context.adapter): DbscStore =>
+    config.store?.(context) ?? createAdapterDbscStore(adapter as DbscStoreAdapter);
 
   /** Reads the session the request carries and whether it is proven. No writes. */
   async function sessionState(ctx: HookContext): Promise<SessionState> {
@@ -1024,9 +1024,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
                       replacedUnproven.set(endpoint.context, users.add(session.userId));
                     }
                   }
-                  // Only worth a read when someone listens for `released`.
+                  // Only worth a read when someone listens for `released`. It reads through
+                  // the transaction Better Auth may have open, as `/change-password` does:
+                  // the base adapter would wait for a connection that transaction holds.
                   if (!config.onEvent) return;
-                  if (await storeFor(ctx).find(session.id)) releasing.add(session);
+                  const store = storeFor(ctx, await getCurrentAdapter(ctx.adapter));
+                  if (await store.find(session.id)) releasing.add(session);
                 },
                 async after(session: Session, endpoint) {
                   await storeFor(ctx).delete(session.id);
