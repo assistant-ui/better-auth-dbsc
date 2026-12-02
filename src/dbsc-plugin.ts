@@ -184,9 +184,9 @@ export interface DbscOptions {
    * cookie (and any `multiSession()` or `admin_session` cookie naming it) is dropped from
    * the request, as if absent. Every endpoint then behaves as signed out, `getSession`
    * answers `null`, and the session itself is untouched, so a copied cookie can never sign
-   * the owner out. A request with `Authorization: Bearer` that carries a bound session is
-   * refused with 401 unless the bound cookie proves it and the bearer token names that same
-   * session.
+   * the owner out. With `bearer()` installed, a request with `Authorization: Bearer` that
+   * carries a bound session is refused with 401 unless the bound cookie proves it and the
+   * bearer token names that same session.
    */
   enforcement?: {
     /**
@@ -1662,9 +1662,11 @@ function isMultiSessionCookie(ctx: HookContext, name: string): boolean {
 /**
  * The session token in `Authorization: Bearer`, read the way the `bearer()` plugin reads
  * it, which turns it into the session cookie in its own hook. Not verified: here it can
- * only cause a refusal, so a bad signature counts the same as a good one.
+ * only cause a refusal, so a bad signature counts the same as a good one. Without
+ * `bearer()`, nothing in Better Auth reads a session from the header, so it carries none.
  */
 function readBearerToken(ctx: HookContext): string | null {
+  if (!ctx.context.hasPlugin("bearer")) return null;
   const value = ctx.request?.headers.get("authorization") || ctx.headers?.get("authorization");
   if (!value || value.slice(0, 7).toLowerCase() !== "bearer ") return null;
   const token = value.slice(7).trim();

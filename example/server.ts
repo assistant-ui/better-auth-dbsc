@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { isAPIError } from "better-auth/api";
 import { toNodeHandler } from "better-auth/node";
 import { auth } from "./auth.ts";
 
@@ -38,15 +39,27 @@ const page = `<!doctype html>
 </script>`;
 
 export const server = createServer(async (req, res) => {
-  if (req.url?.startsWith("/api/auth/")) return authHandler(req, res);
-  if (req.url === "/me") {
-    // App routes go through auth.api, so DBSC enforcement applies here too.
-    const headers = new Headers(req.headers as Record<string, string>);
-    const session = await auth.api.getSession({ headers });
-    const { state } = await auth.api.getDbscStatus({ headers });
-    res.writeHead(session ? 200 : 401, { "content-type": "application/json" });
-    return res.end(JSON.stringify(session ? { user: session.user.email, dbsc: state } : null));
+  try {
+    if (req.url?.startsWith("/api/auth/")) return await authHandler(req, res);
+    if (req.url === "/me") {
+      // App routes go through auth.api, so DBSC enforcement applies here too.
+      const headers = new Headers(req.headers as Record<string, string>);
+      const session = await auth.api.getSession({ headers });
+      const { state } = await auth.api.getDbscStatus({ headers });
+      res.writeHead(session ? 200 : 401, { "content-type": "application/json" });
+      return res.end(JSON.stringify(session ? { user: session.user.email, dbsc: state } : null));
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(page);
+  } catch (error) {
+    // A rejected request handler takes the process down, so answer instead. With bearer()
+    // installed, getSession throws 401 DBSC_CREDENTIAL_REQUIRED for a bound session's token
+    // sent without its bound cookie.
+    if (!isAPIError(error)) console.error(error);
+    if (res.headersSent) return res.destroy();
+    res.writeHead(isAPIError(error) ? error.statusCode : 500, {
+      "content-type": "application/json",
+    });
+    res.end(JSON.stringify(isAPIError(error) ? error.body : null));
   }
-  res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-  res.end(page);
 }).listen(port, host, () => console.log(`http://localhost:${port}`));

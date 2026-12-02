@@ -715,6 +715,33 @@ describe("enforcement", () => {
     expect((await viaBearer.fetch("/list-sessions", { headers })).status).toBe(401);
   });
 
+  it("throws from auth.api.getSession for a bound session sent as a bearer token", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [bearer()] });
+    const { browser } = await signUpAndBind(auth);
+    const token = decodeURIComponent(browser.cookies.get("better-auth.session_token")!);
+    const headers = new Headers({ authorization: `Bearer ${token}` });
+    await expect(auth.api.getSession({ headers })).rejects.toMatchObject({
+      statusCode: 401,
+      body: { code: DBSC_ERROR_CODES.DBSC_CREDENTIAL_REQUIRED.code },
+    });
+  });
+
+  it("ignores Authorization without bearer(), which is all that reads a session from it", async () => {
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth({ onEvent: (event) => void events.push(event) });
+    const { browser } = await signUpAndBind(auth);
+    const token = decodeURIComponent(browser.cookies.get("better-auth.session_token")!);
+    events.length = 0;
+    for (const value of [token, token.split(".")[0]!]) {
+      const headers = new Headers({ authorization: `Bearer ${value}` });
+      expect(await auth.api.getSession({ headers })).toBeNull();
+      const response = await new Browser(auth).fetch("/get-session", { headers });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toBeNull();
+    }
+    expect(events).toEqual([]);
+  });
+
   it("lets a user whose device key is gone sign in again", async () => {
     const { auth } = await createTestAuth();
     const email = "returning@example.com";
@@ -2410,7 +2437,7 @@ describe("enforcement off", () => {
       const events: DbscEvent[] = [];
       const { auth, database } = await createTestAuth(
         { enforcement: { enabled }, onEvent: (event) => void events.push(event) },
-        { plugins: [readsSessionPlugin, admin(), multiSession(), echo] },
+        { plugins: [readsSessionPlugin, admin(), multiSession(), bearer(), echo] },
         { dbscLast: true },
       );
       const missingFor = async (browser: Browser, via: DbscCarrier) => {
@@ -2454,7 +2481,12 @@ describe("enforcement off", () => {
         const echoed = response.ok ? ((await response.json()) as Echoed) : null;
         return { status: response.status, echoed, events: [...events] };
       };
-      return { send, cookie: thief.cookieHeader, authorization, missing };
+      // `bearer()` hands the endpoint the bearer token as the session cookie, the rest as sent.
+      const viaBearer = thief.cookieHeader.replace(
+        cookieOwner.cookies.get(SESSION_COOKIE)!,
+        bearerOwner.cookies.get(SESSION_COOKIE)!,
+      );
+      return { send, cookie: thief.cookieHeader, viaBearer, authorization, missing };
     };
 
     const observed = await copiedEverywhere(false);
@@ -2463,7 +2495,7 @@ describe("enforcement off", () => {
     expect(await observed.send(true)).toEqual({
       status: 200,
       echoed: {
-        cookie: observed.cookie,
+        cookie: observed.viaBearer,
         authorization: observed.authorization,
         session: missing.cookie.sessionId,
       },
