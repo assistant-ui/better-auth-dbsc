@@ -546,6 +546,16 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   const createdSessions = new WeakMap<object, Set<string>>();
 
   /**
+   * Users whose session each request deleted while acting as it, without a live bound
+   * cookie for it, keyed like `createdSessions`. Some endpoints replace the session they
+   * were called with, such as `twoFactor()`'s enable and disable, which need no password
+   * with `allowPasswordless`. A copied cookie can call those, so the replacement is offered
+   * DBSC only when the request proved the session it replaces bound. Otherwise the thief
+   * could bind it to their own key.
+   */
+  const replacedUnproven = new WeakMap<object, Set<string>>();
+
+  /**
    * Requests that answered a `freshProof` path. An endpoint dispatched inside the same
    * request (the OAuth provider's consent re-enters `/oauth2/authorize` this way) is not
    * challenged again: the answer was spent on the outer one, so it could never pass.
@@ -974,7 +984,24 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
                 },
               },
               delete: {
-                async before(session: Session) {
+                async before(session: Session, endpoint) {
+                  // Better Auth caches the session the request acts as when it reads it. No
+                  // database read here: some endpoints delete inside a transaction.
+                  if (endpoint?.context.session?.session.token === session.token) {
+                    // The first copy, as the gate's `getCookie` reads it.
+                    const { name } = endpoint.context.createAuthCookie(DBSC_COOKIE_KEYS.bound);
+                    const bound = cookiePairs(endpoint.headers).find((pair) => pair.name === name);
+                    const proven = await readBoundToken({
+                      secret: endpoint.context.secret,
+                      sessionToken: session.token,
+                      token: bound && decodeCookieValue(bound.value),
+                      nowMs: config.now(),
+                    });
+                    if (!proven) {
+                      const users = replacedUnproven.get(endpoint.context) ?? new Set<string>();
+                      replacedUnproven.set(endpoint.context, users.add(session.userId));
+                    }
+                  }
                   // Only worth a read when someone listens for `released`.
                   if (!config.onEvent) return;
                   if (await storeFor(ctx).find(session.id)) releasing.add(session);
@@ -1376,6 +1403,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             // DBSC binds a cookie, so a session handed out as a token is not offered.
             // `deviceAuthorization()`'s poll creates one that a copied cookie approved.
             if (!setsSessionCookie(ctx, issued.session.token)) return;
+            // A session that replaces one the request couldn't prove bound stays unbound.
+            if (replacedUnproven.get(ctx.context)?.has(issued.session.userId)) return;
             if (!(await config.enabled())) return;
             // `admin()` marks an impersonation session with the admin's user id. The browser
             // keeps one DBSC session per site and identifier, so registering it would replace

@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import {
   createAuthEndpoint,
@@ -834,6 +835,160 @@ describe("which sessions are offered DBSC", () => {
     expect(await browser.status()).toBe("bound");
   });
 
+  // `multiSession()` deletes the browser's older session of the same user in its after hook,
+  // which runs before dbsc()'s when dbsc() comes last.
+  it.each([
+    ["", () => [], false],
+    [" with multiSession(), dbsc() first", () => [multiSession()], false],
+    [" with multiSession(), dbsc() last", () => [multiSession()], true],
+  ] as const)(
+    "offers DBSC when a browser that still has a plain session signs in again%s",
+    async (_, plugins, dbscLast) => {
+      const { auth } = await createTestAuth({}, { plugins: plugins() }, { dbscLast });
+      const browser = new Browser(auth);
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      await browser.signUp(email); // offered, but not registered, so the session stays plain
+      const plain = browser.cookies.get(SESSION_COOKIE);
+
+      const signIn = await browser.signIn(email);
+      expect(signIn.status).toBe(200);
+      expect(browser.cookies.get(SESSION_COOKIE)).not.toBe(plain);
+      await bindFrom(browser, signIn);
+      expect(await browser.status()).toBe("bound");
+    },
+  );
+
+  // `anonymous()` deletes the anonymous user and its session in its after hook.
+  it.each([false, true])(
+    "offers DBSC when an anonymous user signs up, dbscLast: %s",
+    async (dbscLast) => {
+      const { auth } = await createTestAuth({}, { plugins: [anonymous()] }, { dbscLast });
+      const browser = new Browser(auth);
+      await browser.post("/sign-in/anonymous", {}); // offered, but not registered
+
+      const signUp = await browser.signUp();
+      expect(signUp.status).toBe(200);
+      await bindFrom(browser, signUp);
+      expect(await browser.status()).toBe("bound");
+      expect((await browser.getSession())?.user.isAnonymous).toBe(false);
+    },
+  );
+
+  /**
+   * A user who signs in by magic link has no password, so with `allowPasswordless` whoever
+   * holds their session cookie can enable or disable two-factor. Better Auth then replaces
+   * the session the request carried with a new one.
+   */
+  async function passwordlessTwoFactor(
+    twoFactorOptions: Parameters<typeof twoFactor>[0],
+    dbscOptions: DbscOptions,
+  ) {
+    let token = "";
+    const sendMagicLink = async (data: { token: string }) => void (token = data.token);
+    const { auth } = await createTestAuth(dbscOptions, {
+      plugins: [
+        magicLink({ sendMagicLink }),
+        twoFactor({
+          allowPasswordless: true,
+          otpOptions: { sendOTP: async () => {} },
+          ...twoFactorOptions,
+        }),
+      ],
+    });
+    const owner = new Browser(auth);
+    await owner.post("/sign-in/magic-link", { email: "owner@example.com" });
+    const signedIn = await owner.fetch(`/magic-link/verify?token=${token}`);
+    return { auth, owner, signedIn };
+  }
+
+  /** Each makes a request that replaces the session `browser` carries with a new one. */
+  const replacements: Record<
+    string,
+    {
+      options: Parameters<typeof twoFactor>[0];
+      /** Run by the owner first. */
+      prepare?: (owner: Browser) => Promise<Response>;
+      replace: (browser: Browser) => Promise<Response>;
+    }
+  > = {
+    "/two-factor/enable with OTP": {
+      options: {},
+      replace: (browser) => browser.post("/two-factor/enable", { method: "otp" }),
+    },
+    "/two-factor/enable with TOTP and skipVerificationOnEnable": {
+      options: { skipVerificationOnEnable: true },
+      replace: (browser) => browser.post("/two-factor/enable", { method: "totp" }),
+    },
+    "/two-factor/verify-totp enrolling TOTP": {
+      options: {},
+      replace: async (browser) => {
+        const enabled = await browser.post("/two-factor/enable", { method: "totp" });
+        const { totpURI } = await enabled.json();
+        return browser.post("/two-factor/verify-totp", { code: totpCode(totpURI) });
+      },
+    },
+    "/two-factor/disable": {
+      options: {},
+      prepare: (owner) => owner.post("/two-factor/enable", { method: "otp" }),
+      replace: (browser) => browser.post("/two-factor/disable", {}),
+    },
+  };
+
+  it.each(Object.entries(replacements))(
+    "keeps unbound a session that replaces a copied plain one: %s",
+    async (_, { options, prepare, replace }) => {
+      const { auth, owner } = await passwordlessTwoFactor(options, denyUnbound);
+      if (prepare) expect((await prepare(owner)).status).toBe(200);
+      const thief = new Browser(auth);
+      thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+      const replaced = await replace(thief);
+      expect(replaced.status).toBe(200);
+      expect(thief.cookies.get(SESSION_COOKIE)).not.toBe(owner.cookies.get(SESSION_COOKIE));
+      expect(replaced.headers.get("secure-session-registration")).toBeNull();
+      expect(replaced.headers.get("sec-session-registration")).toBeNull();
+      const denied = await thief.post("/update-user", { name: "thief was here" });
+      expect(denied.status).toBe(403);
+      expect((await denied.json()).code).toBe("DBSC_BINDING_REQUIRED");
+      expect(await thief.status()).toBe("unbound");
+    },
+  );
+
+  // `/change-password` deletes the request's session inside a transaction.
+  it("offers DBSC for the session /change-password replaces only when it was bound", async () => {
+    const { auth } = await createTestAuth();
+    const body = {
+      currentPassword: "correct-horse-battery",
+      newPassword: "another-horse-battery",
+      revokeOtherSessions: true,
+    };
+    const plain = new Browser(auth);
+    await plain.signUp();
+    const fromPlain = await plain.post("/change-password", body);
+    expect(fromPlain.status).toBe(200);
+    expect(fromPlain.headers.get("secure-session-registration")).toBeNull();
+
+    const { browser } = await signUpAndBind(auth);
+    const fromBound = await browser.post("/change-password", body);
+    expect(fromBound.status).toBe(200);
+    await bindFrom(browser, fromBound);
+    expect(await browser.status()).toBe("bound");
+  });
+
+  it.each(Object.entries(replacements))(
+    "offers DBSC for a session that replaces a bound one: %s",
+    async (_, { options, prepare, replace }) => {
+      const { owner, signedIn } = await passwordlessTwoFactor(options, {});
+      await bindFrom(owner, signedIn);
+      if (prepare) await bindFrom(owner, await prepare(owner));
+
+      const replaced = await replace(owner);
+      expect(replaced.status).toBe(200);
+      await bindFrom(owner, replaced);
+      expect(await owner.status()).toBe("bound");
+    },
+  );
+
   it.each<[string, Partial<BetterAuthOptions>]>([
     ["a cookie prefix", { advanced: { disableOriginCheck: false, cookiePrefix: "my-app" } }],
     ["the __Secure- prefix", { advanced: { disableOriginCheck: false, useSecureCookies: true } }],
@@ -845,6 +1000,28 @@ describe("which sessions are offered DBSC", () => {
     expect(await browser.status()).toBe("bound");
   });
 });
+
+/** Registers a new device key from the offer in `response`, as Chrome would. */
+async function bindFrom(browser: Browser, response: Response) {
+  const offered = challengeFrom(response.headers.get("secure-session-registration"));
+  const device = await Device.create();
+  const register = await browser.register(await device.registrationProof(offered));
+  expect(register.status).toBe(200);
+}
+
+/** The current code for a `totpURI`, as an authenticator app computes it (RFC 6238). */
+function totpCode(totpURI: string): string {
+  const secret = new URL(totpURI).searchParams.get("secret")!;
+  const bits = [...secret.toUpperCase()]
+    .map((char) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(char).toString(2).padStart(5, "0"))
+    .join("");
+  const key = Buffer.from(bits.match(/.{8}/g)!.map((byte) => parseInt(byte, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
+  const mac = createHmac("sha1", key).update(counter).digest();
+  const code = (mac.readUInt32BE(mac[mac.length - 1]! & 0xf) & 0x7fffffff) % 1_000_000;
+  return String(code).padStart(6, "0");
+}
 
 describe("DBSC helper authentication", () => {
   it.each([
