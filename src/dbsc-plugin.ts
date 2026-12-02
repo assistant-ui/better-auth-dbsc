@@ -42,6 +42,7 @@ import {
   type DbscStoreAdapter,
 } from "./store.ts";
 import { DBSC_ERROR_CODES } from "./error-codes.ts";
+import { createRateLimiter } from "./rate-limit.ts";
 import packageJson from "../package.json" with { type: "json" };
 
 export { DBSC_ERROR_CODES };
@@ -227,8 +228,13 @@ export interface DbscOptions {
     expiresIn?: number;
   };
   /**
-   * Rate limit for the register and refresh endpoints, per client address, through
-   * Better Auth's own limiter. Generous by default: an office shares one address.
+   * Rate limit for the register and refresh endpoints, per session: `max` requests to each
+   * in every `window` seconds. A request counts once its challenge checks out, before its
+   * proof's signature is verified, so only a client holding the session's cookie and a
+   * challenge issued for it can use up the session's budget. Over it, the request gets
+   * `429 DBSC_RATE_LIMITED` with `X-Retry-After`. Counts are kept in Better Auth's
+   * rate-limit storage, and the limit applies while Better Auth's limiter is on, which is
+   * in production by default. Better Auth's per-address limit doesn't apply to these paths.
    */
   rateLimit?: {
     /** @default true */
@@ -587,6 +593,26 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   /** The store. The default one reads through `adapter`, Better Auth's base adapter unless given. */
   const storeFor = (context: AuthContext, adapter: object = context.adapter): DbscStore =>
     config.store?.(context) ?? createAdapterDbscStore(adapter as DbscStoreAdapter);
+
+  const consumeRateLimit = createRateLimiter();
+
+  /**
+   * Counts a register or refresh request against its session's budget, once the request's
+   * challenge checks out and before its proof's signature is verified. Over the budget, a
+   * 429: the challenge stays unspent and the binding untouched.
+   */
+  async function limitSession(ctx: HookContext, path: string, session: Session) {
+    if (!config.rateLimit.enabled || !ctx.context.rateLimit.enabled) return;
+    const retryAfter = await consumeRateLimit(
+      ctx.context,
+      `dbsc:${session.id}|${path}`,
+      config.rateLimit,
+      config.now(),
+    );
+    if (retryAfter === null) return;
+    ctx.setHeader("X-Retry-After", String(retryAfter));
+    throw APIError.from("TOO_MANY_REQUESTS", DBSC_ERROR_CODES.DBSC_RATE_LIMITED);
+  }
 
   /** Reads the session the request carries and whether it is proven. No writes. */
   async function sessionState(ctx: HookContext): Promise<SessionState> {
@@ -1015,6 +1041,19 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       // defense, and a page on another site cannot set the DBSC request headers.
       const skip = ctx.skipOriginCheck;
       const paths = [DBSC_REGISTER_PATH, DBSC_REFRESH_PATH];
+      // Better Auth's limiter counts requests by address and path before routing, so a flood
+      // from anyone in the browser's bucket (an office's address, or in production every
+      // request without a usable client address) would refuse its refresh or registration.
+      // These two paths skip it and count per session instead: see `limitSession`. An entry
+      // for either path in the app's own `customRules` still wins.
+      const rateLimit = {
+        ...ctx.rateLimit,
+        customRules: {
+          [DBSC_REGISTER_PATH]: false,
+          [DBSC_REFRESH_PATH]: false,
+          ...ctx.rateLimit.customRules,
+        },
+      } as const;
       return {
         // A binding goes with its session when Better Auth runs these hooks. A bulk delete
         // runs them only for its first `defaultFindManyLimit` rows: the default table's
@@ -1073,9 +1112,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             },
           },
         },
-        ...(skip === true
-          ? {}
-          : { context: { skipOriginCheck: Array.isArray(skip) ? [...skip, ...paths] : paths } }),
+        context: {
+          rateLimit,
+          ...(skip === true
+            ? {}
+            : { skipOriginCheck: Array.isArray(skip) ? [...skip, ...paths] : paths }),
+        },
       };
     },
 
@@ -1154,6 +1196,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           if (!jti || !challenge) {
             throw await refused("invalid_challenge", DBSC_ERROR_CODES.DBSC_INVALID_CHALLENGE);
           }
+          await limitSession(ctx, DBSC_REGISTER_PATH, found.session);
 
           let verified;
           try {
@@ -1285,6 +1328,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               break;
             }
           }
+          if (challenge) await limitSession(ctx, DBSC_REFRESH_PATH, target.found.session);
           let rejected = challenge ? await rejection(target) : null;
           if (jti && targets.length > 1 && (!challenge || rejected !== null)) {
             for (const other of targets) {
@@ -1535,17 +1579,6 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
         },
       ],
     },
-
-    rateLimit: !config.rateLimit.enabled
-      ? undefined
-      : [
-          {
-            pathMatcher: (path: string) =>
-              path === DBSC_REGISTER_PATH || path === DBSC_REFRESH_PATH,
-            window: config.rateLimit.window,
-            max: config.rateLimit.max,
-          },
-        ],
 
     $ERROR_CODES: DBSC_ERROR_CODES,
 
