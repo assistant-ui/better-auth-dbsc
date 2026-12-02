@@ -17,7 +17,12 @@ export type DbscProofKind = "refresh" | "fresh-proof";
  * Auth's adapter. Bring your own to keep them in Redis, a KV store, or an existing table.
  */
 export interface DbscStore {
-  /** The binding for this session, or `null` for a plain session. */
+  /**
+   * The binding for this session, or `null` for a plain session. With `onEvent` set, the
+   * session delete hook calls it inside Better Auth's transaction when the delete runs in
+   * one. A store over Better Auth's adapter reads through `getCurrentAdapter(context.adapter)`
+   * there, not `context.adapter`, which waits for the connection the transaction holds.
+   */
   find(sessionId: string): Promise<DbscBinding | null>;
   /**
    * Stores the binding unless the session already has one, and says whether it was
