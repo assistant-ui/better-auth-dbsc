@@ -244,7 +244,7 @@ describe("registration", () => {
         },
       },
       // A custom store gets no table from dbsc(), so this one declares the table it uses.
-      { plugins: [{ id: "dbsc-session-table", schema: dbscSchema }] },
+      { plugins: [{ id: "dbsc-session-table", schema: structuredClone(dbscSchema) }] },
     );
     const browser = new Browser(auth);
     const registration = await browser.signUp();
@@ -2745,7 +2745,7 @@ describe("store", () => {
   it("keeps the dbscSession table for a custom store that declares it", async () => {
     const { auth, database } = await createTestAuth(
       { store: (ctx) => createAdapterDbscStore(ctx.adapter as unknown as DbscStoreAdapter) },
-      { plugins: [{ id: "dbsc-session-table", schema: dbscSchema }] },
+      { plugins: [{ id: "dbsc-session-table", schema: structuredClone(dbscSchema) }] },
     );
     expect((await signUpAndBind(auth)).register.status).toBe(200);
     expect(
@@ -2755,6 +2755,8 @@ describe("store", () => {
 
   it("declares the dbscSession table, renamed by `schema`, for the default store", async () => {
     expect(dbsc().schema).toEqual(dbscSchema);
+    // Its own copy: Better Auth 1.7.0 writes into the schema a plugin gives it.
+    expect(dbsc().schema).not.toBe(dbscSchema);
     expect(dbsc({ store: createMemoryDbscStore() }).schema).toBeUndefined();
     expect(dbsc({ store: () => createMemoryDbscStore() }).schema).toBeUndefined();
 
@@ -2765,6 +2767,9 @@ describe("store", () => {
     expect(tableNames(database)).not.toContain("dbscSession");
     expect(database.prepare('select "session_id" from "dbsc_session"').all()).toHaveLength(1);
     expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    // The rename stays with that instance.
+    expect(dbscSchema.dbscSession).not.toHaveProperty("modelName");
+    expect(dbscSchema.dbscSession.fields.sessionId).not.toHaveProperty("fieldName");
   });
 
   it("migrates the default table exactly as the checked-in SQL says", async () => {

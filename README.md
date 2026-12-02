@@ -378,8 +378,10 @@ With a custom `store`, `dbsc()` declares no `dbscSession` table, so migrations d
 ```ts
 import { dbsc, dbscSchema } from "@assistant-ui/better-auth-dbsc";
 
-plugins: [dbsc({ store }), { id: "dbsc-session-table", schema: dbscSchema }],
+plugins: [dbsc({ store }), { id: "dbsc-session-table", schema: structuredClone(dbscSchema) }],
 ```
+
+Pass a copy, not `dbscSchema` itself: Better Auth 1.7.0 writes into the schema a plugin gives it, such as the resolved name of a renamed `session` model, and every other user of `dbscSchema` in the process would see the change.
 
 ## Client
 

@@ -997,8 +997,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     id: "dbsc",
     version: packageJson.version,
     // Only the default store keeps bindings in `dbscSession`. A custom store gets no table,
-    // so nothing references a `session` table that may not exist.
-    schema: config.store ? undefined : mergeSchema(dbscSchema, options?.schema),
+    // so nothing references a `session` table that may not exist. Better Auth 1.7.0 writes
+    // into the schema it's given, in `mergeSchema` and when it migrates, so each dbsc() gets
+    // its own copy and the exported `dbscSchema` never changes.
+    schema: config.store ? undefined : mergeSchema(structuredClone(dbscSchema), options?.schema),
 
     init(ctx) {
       // Better Auth's stateless mode keeps sessions in the cookie cache and in the memory of
