@@ -555,12 +555,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   const createdSessions = new WeakMap<object, Set<string>>();
 
   /**
-   * Users whose session each request deleted while acting as it, without a live bound
-   * cookie for it, keyed like `createdSessions`. Some endpoints replace the session they
+   * Users whose session each request's endpoint deleted while acting as it, without a live
+   * bound cookie for it, keyed like `createdSessions`. Some endpoints replace the session they
    * were called with, such as `twoFactor()`'s enable and disable, which need no password
    * with `allowPasswordless`. A copied cookie can call those, so the replacement is offered
    * DBSC only when the request proved the session it replaces bound. Otherwise the thief
-   * could bind it to their own key.
+   * could bind it to their own key. Deletes from after hooks don't count: `multiSession()`'s
+   * removes a browser's older session of the user who just signed in, which replaces nothing.
    */
   const replacedUnproven = new WeakMap<object, Set<string>>();
 
@@ -1015,8 +1016,14 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               delete: {
                 async before(session: Session, endpoint) {
                   // Better Auth caches the session the request acts as when it reads it. No
-                  // database read here: some endpoints delete inside a transaction.
-                  if (endpoint?.context.session?.session.token === session.token) {
+                  // database read here: some endpoints delete inside a transaction. Better Auth
+                  // sets `returned` once the endpoint is done, before the after hooks run.
+                  const returned = (endpoint?.context as { returned?: unknown } | undefined)
+                    ?.returned;
+                  if (
+                    returned === undefined &&
+                    endpoint?.context.session?.session.token === session.token
+                  ) {
                     // The first copy, as the gate's `getCookie` reads it.
                     const { name } = endpoint.context.createAuthCookie(DBSC_COOKIE_KEYS.bound);
                     const bound = cookiePairs(endpoint.headers).find((pair) => pair.name === name);

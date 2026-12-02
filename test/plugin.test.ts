@@ -837,15 +837,26 @@ describe("which sessions are offered DBSC", () => {
   });
 
   // `multiSession()` deletes the browser's older session of the same user in its after hook,
-  // which runs before dbsc()'s when dbsc() comes last.
+  // which runs before dbsc()'s when dbsc() comes last. A `hooks.before` that reads the session
+  // makes that older session the one the request acts as.
   it.each([
-    ["", () => [], false],
-    [" with multiSession(), dbsc() first", () => [multiSession()], false],
-    [" with multiSession(), dbsc() last", () => [multiSession()], true],
+    ["", () => ({}), false],
+    [" with multiSession(), dbsc() first", () => ({ plugins: [multiSession()] }), false],
+    [" with multiSession(), dbsc() last", () => ({ plugins: [multiSession()] }), true],
+    [
+      " with multiSession(), dbsc() first, after hooks.before read the session",
+      () => ({ plugins: [multiSession()], hooks: { before: readsSession } }),
+      false,
+    ],
+    [
+      " with multiSession(), dbsc() last, after hooks.before read the session",
+      () => ({ plugins: [multiSession()], hooks: { before: readsSession } }),
+      true,
+    ],
   ] as const)(
     "offers DBSC when a browser that still has a plain session signs in again%s",
-    async (_, plugins, dbscLast) => {
-      const { auth } = await createTestAuth({}, { plugins: plugins() }, { dbscLast });
+    async (_, extra, dbscLast) => {
+      const { auth } = await createTestAuth({}, extra(), { dbscLast });
       const browser = new Browser(auth);
       const email = `user-${crypto.randomUUID()}@example.com`;
       await browser.signUp(email); // offered, but not registered, so the session stays plain
@@ -883,19 +894,27 @@ describe("which sessions are offered DBSC", () => {
   async function passwordlessTwoFactor(
     twoFactorOptions: Parameters<typeof twoFactor>[0],
     dbscOptions: DbscOptions,
+    /** Adds `multiSession()` with dbsc() last, and a `hooks.before` that reads the session. */
+    withMultiSession = false,
   ) {
     let token = "";
     const sendMagicLink = async (data: { token: string }) => void (token = data.token);
-    const { auth } = await createTestAuth(dbscOptions, {
-      plugins: [
-        magicLink({ sendMagicLink }),
-        twoFactor({
-          allowPasswordless: true,
-          otpOptions: { sendOTP: async () => {} },
-          ...twoFactorOptions,
-        }),
-      ],
-    });
+    const { auth } = await createTestAuth(
+      dbscOptions,
+      {
+        plugins: [
+          magicLink({ sendMagicLink }),
+          twoFactor({
+            allowPasswordless: true,
+            otpOptions: { sendOTP: async () => {} },
+            ...twoFactorOptions,
+          }),
+          ...(withMultiSession ? [multiSession()] : []),
+        ],
+        ...(withMultiSession && { hooks: { before: readsSession } }),
+      },
+      { dbscLast: withMultiSession },
+    );
     const owner = new Browser(auth);
     await owner.post("/sign-in/magic-link", { email: "owner@example.com" });
     const signedIn = await owner.fetch(`/magic-link/verify?token=${token}`);
@@ -935,10 +954,19 @@ describe("which sessions are offered DBSC", () => {
     },
   };
 
-  it.each(Object.entries(replacements))(
+  it.each(
+    Object.entries(replacements).flatMap(([name, replacement]) => [
+      [name, replacement, false] as const,
+      [
+        `${name}, with multiSession(), dbsc() last, after hooks.before read the session`,
+        replacement,
+        true,
+      ] as const,
+    ]),
+  )(
     "keeps unbound a session that replaces a copied plain one: %s",
-    async (_, { options, prepare, replace }) => {
-      const { auth, owner } = await passwordlessTwoFactor(options, denyUnbound);
+    async (_, { options, prepare, replace }, withMultiSession) => {
+      const { auth, owner } = await passwordlessTwoFactor(options, denyUnbound, withMultiSession);
       if (prepare) expect((await prepare(owner)).status).toBe(200);
       const thief = new Browser(auth);
       thief.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
