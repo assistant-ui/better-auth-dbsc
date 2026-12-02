@@ -358,6 +358,8 @@ Prune bindings whose session is gone or expired, the way you prune sessions. Tha
 
 `bind` and `spend` must be atomic. Of two racing registrations, at most one binds, and of two requests carrying the same proof, at most one spends. `spend` also refuses a challenge older than the newest one spent. The default store does this with one guarded `incrementOne`. `createMemoryDbscStore()` is there for tests and single-instance development.
 
+With `onEvent` set, `find` can run inside a Better Auth transaction. The session delete hook calls it to know whether to report `released`, and since Better Auth 1.7.8, `/change-password` and password resets that revoke sessions delete them in a transaction. The default store reads through that transaction. A store that reads through Better Auth's adapter has to do the same: get the adapter from `getCurrentAdapter(context.adapter)`, exported by `better-auth`, on each call. Inside a transaction it returns the transaction's adapter, and outside one it returns `context.adapter`. Reading through `context.adapter` inside the transaction waits for a connection the transaction holds: forever on SQLite, and on a connection pool whenever every connection is taken. `delete` runs after the transaction commits, and a store on its own connection, such as Redis, isn't affected.
+
 If sessions live only in `secondaryStorage`, the default store refuses to start, because its rows reference `session.id`. Set `session.storeSessionInDatabase: true` or pass a `store`.
 
 ## Client
