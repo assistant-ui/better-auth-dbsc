@@ -682,12 +682,15 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * as it arrived. Every later hook parses the cookies anew, so `dbsc()`'s own hook, run
    * after `enforce`, finds nothing left to drop or report.
    *
-   * Returns the cookies to drop and the sessions an endpoint may act as.
+   * Returns the cookies to drop and the sessions an endpoint may act as. `outside` is a
+   * session an earlier hook built with no stored session behind it, such as `apiKey()`'s
+   * from an API key header. Nothing binds it, so `freshProof` treats it as plain.
    */
   async function gate(ctx: HookContext): Promise<{
     drop: Map<string, Set<string>>;
     disableCookieCache: boolean;
     sessions: Exclude<SessionState, { kind: "none" | "unproven" }>[];
+    outside: Session | null;
   }> {
     const sessionCookie = ctx.context.authCookies.sessionToken.name;
     const { cookieToken, bearerToken, resolved, unproven, stateOf } = await inspect(ctx);
@@ -735,6 +738,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     // A token-less cached session can't be checked, so it fails. A server-side miss on the
     // session cookie overrules the cookie cache that session may have come from.
     const cached: unknown = ctx.context.session?.session?.token;
+    let outside: Session | null = null;
     if (ctx.context.session) {
       const state = typeof cached === "string" && cached ? await stateOf(cached) : null;
       if (
@@ -743,6 +747,11 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
         (state.kind === "none" && cached === endpointToken)
       ) {
         ctx.context.session = null;
+      } else if (state.kind === "none") {
+        outside = ctx.context.session.session;
+      } else {
+        // The endpoint acts as this one, whichever token it came from.
+        sessions.push(state);
       }
     }
 
@@ -763,6 +772,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       drop,
       disableCookieCache,
       sessions: sessions.filter((state, i) => sessions.indexOf(state) === i),
+      outside,
     };
   }
 
@@ -811,20 +821,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   /** Applies a `freshProof` path's policy to a session that is not bound. */
   async function unboundPolicy(
     ctx: HookContext,
-    state: Extract<SessionState, { kind: "plain" }>,
+    session: Session,
     action: string,
     policy: DbscUnboundPolicy,
   ) {
     if (policy === "allow") return;
     if (policy === "fresh-session") {
       const freshAge = ctx.context.sessionConfig.freshAge;
-      if (
-        freshAge === 0 ||
-        config.now() - new Date(state.session.createdAt).getTime() < freshAge * 1000
-      )
+      if (freshAge === 0 || config.now() - new Date(session.createdAt).getTime() < freshAge * 1000)
         return;
     }
-    await emit(ctx, { type: "unbound_refused", ...ids(state.session), action, policy });
+    await emit(ctx, { type: "unbound_refused", ...ids(session), action, policy });
     throw APIError.from(
       "FORBIDDEN",
       policy === "deny"
@@ -1411,7 +1418,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               await inspect(ctx);
               return;
             }
-            const { drop, sessions, disableCookieCache } = await gate(ctx);
+            const { drop, sessions, outside, disableCookieCache } = await gate(ctx);
             // As if those cookies were absent: the endpoint answers as signed out, and
             // nothing it does can touch the owner's session.
             const result =
@@ -1428,8 +1435,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             const policy = ctx.path ? config.freshProof.paths.get(ctx.path) : undefined;
             if (!policy) return result;
             for (const state of sessions) {
-              if (state.kind === "plain") await unboundPolicy(ctx, state, ctx.path!, policy);
+              if (state.kind === "plain")
+                await unboundPolicy(ctx, state.session, ctx.path!, policy);
             }
+            if (outside) await unboundPolicy(ctx, outside, ctx.path!, policy);
             const state = sessions.find((state) => state.kind === "bound");
             if (state?.kind === "bound") {
               if (ctx.request && answeredRequests.has(ctx.request)) return result;

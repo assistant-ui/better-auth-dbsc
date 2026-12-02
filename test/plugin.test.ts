@@ -1927,6 +1927,25 @@ for (const [where, withReader] of readers) {
       expect((await plain.getSession())?.user.name).toBe("Plain");
     });
 
+    it("applies freshProof to the session it read", async () => {
+      const { auth, clock } = await withReader({
+        freshProof: { paths: { "/update-user": { unbound: "deny" } } },
+      });
+      const plain = new Browser(auth);
+      await plain.signUp();
+      const denied = await plain.post("/update-user", { name: "Plain" });
+      expect((await denied.json()).code).toBe("DBSC_BINDING_REQUIRED");
+
+      // The bound session read here is checked as bound, never as plain.
+      const { browser, device } = await signUpAndBind(auth);
+      clock.advance(1);
+      const challenged = await browser.post("/update-user", { name: "Owner" });
+      expect((await challenged.json()).code).toBe("DBSC_FRESH_PROOF_REQUIRED");
+      clock.advance(1);
+      await refreshLikeChrome(browser, device);
+      expect((await browser.post("/update-user", { name: "Owner" })).status).toBe(200);
+    });
+
     it("refuses a bound session carried by a bearer token", async () => {
       const { auth } = await withReader({}, { plugins: [bearer()] });
       const { browser: owner } = await signUpAndBind(auth);
@@ -2612,6 +2631,153 @@ describe("freshProof unbound policies", () => {
     });
     expect(response.status).toBe(403);
     expect((await response.json()).code).toBe("SESSION_NOT_FRESH");
+  });
+});
+
+/**
+ * Stands in for `apiKey({ enableSessionForAPIKeys: true })` from `@better-auth/api-key`,
+ * which isn't a dependency here. Its before hook (1.7.27, `dist/index.mjs` lines 2348–2428)
+ * reads only the API key header, never a cookie, and puts a session built from the key on
+ * `ctx.context.session`: the key as its token, the key's id as its id, and the request time
+ * as `createdAt`. No session row stands behind it. It also calls `markSessionOutsideStore`,
+ * which none of the endpoints tested here read. `keys` maps a key to its id and user.
+ */
+function apiKeySessions(keys: Map<string, { id: string; userId: string }>) {
+  return {
+    id: "api-key-sessions",
+    hooks: {
+      before: [
+        {
+          matcher: (ctx) => !!ctx.headers?.get("x-api-key"),
+          handler: createAuthMiddleware(async (ctx) => {
+            const key = ctx.headers!.get("x-api-key")!;
+            const apiKey = keys.get(key);
+            const user = apiKey && (await ctx.context.internalAdapter.findUserById(apiKey.userId));
+            if (!apiKey || !user) throw new APIError("UNAUTHORIZED");
+            const session = {
+              user,
+              session: {
+                id: apiKey.id,
+                token: key,
+                userId: apiKey.userId,
+                userAgent: ctx.request?.headers.get("user-agent") ?? null,
+                ipAddress: null,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+                expiresAt: new Date(Date.now() + 604_800_000),
+              },
+            };
+            ctx.context.session = session;
+            if (ctx.path === "/get-session") return session;
+            return { context: ctx };
+          }),
+        },
+      ],
+    },
+  } satisfies BetterAuthPlugin;
+}
+
+describe("sessions other plugins build", () => {
+  /** `apiKeySessions()` listed before `dbsc()`, as the README advises. */
+  async function withApiKeys(pluginOptions: DbscOptions, extra: Partial<BetterAuthOptions> = {}) {
+    const keys = new Map<string, { id: string; userId: string }>();
+    const created = await createTestAuth(
+      pluginOptions,
+      { ...extra, plugins: [apiKeySessions(keys)] },
+      { dbscLast: true },
+    );
+    /** A new API key for the browser's user, and the id its session gets. */
+    const keyFor = async (browser: Browser) => {
+      const key = `key-${crypto.randomUUID()}`;
+      const apiKey = { id: `id-${key}`, userId: String((await browser.getSession())!.user.id) };
+      keys.set(key, apiKey);
+      return { key, ...apiKey };
+    };
+    /** `/update-user` with only the API key, from a browser holding no cookies. */
+    const updateWith = (key: string, name: string) =>
+      new Browser(created.auth).fetch("/update-user", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: ORIGIN, "x-api-key": key },
+        body: JSON.stringify({ name }),
+      });
+    return { ...created, keyFor, updateWith };
+  }
+
+  it("denies a session apiKey() builds on paths that need a device-bound session", async () => {
+    const events: DbscEvent[] = [];
+    const { auth, clock, keyFor, updateWith } = await withApiKeys({
+      freshProof: { paths: { "/update-user": { unbound: "deny" } } },
+      onEvent: (event) => void events.push(event),
+    });
+    const plain = new Browser(auth);
+    await plain.signUp();
+    const plainKey = await keyFor(plain);
+    const refused = await updateWith(plainKey.key, "via api key");
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).code).toBe("DBSC_BINDING_REQUIRED");
+    expect(events).toContainEqual({
+      type: "unbound_refused",
+      sessionId: plainKey.id,
+      userId: plainKey.userId,
+      action: "/update-user",
+      policy: "deny",
+    });
+    expect((await plain.getSession())?.user.name).toBe("Test User");
+
+    // A bound user's key is still a credential nothing binds.
+    const { browser, device } = await signUpAndBind(auth);
+    const boundKey = await keyFor(browser);
+    expect((await updateWith(boundKey.key, "via api key")).status).toBe(403);
+    // Next to the bound browser's cookies, the endpoint would act as the key's session.
+    const both = await browser.fetch("/update-user", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN, "x-api-key": boundKey.key },
+      body: JSON.stringify({ name: "via api key" }),
+    });
+    expect(both.status).toBe(403);
+    expect((await both.json()).code).toBe("DBSC_BINDING_REQUIRED");
+
+    // The bound browser on its own still gets there with a fresh proof.
+    clock.advance(1);
+    const challenged = await browser.post("/update-user", { name: "Owner" });
+    expect((await challenged.json()).code).toBe("DBSC_FRESH_PROOF_REQUIRED");
+    clock.advance(1);
+    await refreshLikeChrome(browser, device);
+    expect((await browser.post("/update-user", { name: "Owner" })).status).toBe(200);
+    expect((await browser.getSession())?.user.name).toBe("Owner");
+
+    // The status helpers read the session cookie and the bearer token only.
+    const headers = new Headers({ "x-api-key": plainKey.key });
+    expect((await auth.api.getDbscStatus({ headers })).state).toBe("no-session");
+  });
+
+  it("asks a session apiKey() builds to be recent under fresh-session", async () => {
+    const { auth, clock, keyFor, updateWith } = await withApiKeys(
+      { freshProof: { paths: ["/update-user"], unbound: "fresh-session" } },
+      { session: { freshAge: 60 } },
+    );
+    const plain = new Browser(auth);
+    await plain.signUp();
+    const { key } = await keyFor(plain);
+    // `apiKey()` dates its session to the request, so in an app it always passes, as it
+    // passes Better Auth's own fresh-session check. The plugin's clock moved an hour past
+    // that date shows the policy reads it.
+    expect((await updateWith(key, "recent")).status).toBe(200);
+    clock.advance(3600);
+    const stale = await updateWith(key, "stale");
+    expect(stale.status).toBe(403);
+    expect((await stale.json()).code).toBe("SESSION_NOT_FRESH");
+  });
+
+  it("lets a session apiKey() builds through where unbound sessions are allowed", async () => {
+    const { auth, keyFor, updateWith } = await withApiKeys({
+      freshProof: { paths: { "/update-user": {} } },
+    });
+    const plain = new Browser(auth);
+    await plain.signUp();
+    const { key } = await keyFor(plain);
+    expect((await updateWith(key, "via api key")).status).toBe(200);
+    expect((await plain.getSession())?.user.name).toBe("via api key");
   });
 });
 
