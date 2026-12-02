@@ -258,10 +258,11 @@ export interface DbscOptions {
   now?: () => number;
   /**
    * Where bindings live. Defaults to a `dbscSession` table through Better Auth's adapter.
-   * Pass a store, or a function that builds one from Better Auth's context.
+   * Pass a store, or a function that builds one from Better Auth's context. With a store,
+   * dbsc() declares no table.
    */
   store?: DbscStore | ((context: AuthContext) => DbscStore);
-  /** Rename the `dbscSession` model or its fields. */
+  /** Rename the default store's `dbscSession` model or its fields. */
   schema?: InferOptionSchema<typeof dbscSchema>;
   /** Protocol details. The defaults suit almost every app. */
   advanced?: {
@@ -995,9 +996,21 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   return {
     id: "dbsc",
     version: packageJson.version,
-    schema: mergeSchema(dbscSchema, options?.schema),
+    // Only the default store keeps bindings in `dbscSession`. A custom store gets no table,
+    // so nothing references a `session` table that may not exist.
+    schema: config.store ? undefined : mergeSchema(dbscSchema, options?.schema),
 
     init(ctx) {
+      // Better Auth's stateless mode keeps sessions in the cookie cache and in the memory of
+      // the process that created them, so `stateFor` would find none on any other instance.
+      if (!ctx.options.database && !ctx.options.secondaryStorage) {
+        throw new BetterAuthError(
+          "dbsc() looks up each request's session on the server, but there is no `database` or " +
+            "`secondaryStorage`, so sessions live only in the cookie cache and in the memory of " +
+            "the process that created them. Every other instance, and this one after a restart, " +
+            "would sign them out. Set `database`.",
+        );
+      }
       if (
         !config.store &&
         ctx.options.secondaryStorage &&
