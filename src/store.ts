@@ -31,10 +31,11 @@ export interface DbscStore {
    */
   spend(sessionId: string, kind: DbscProofKind, issuedAtMs: number): Promise<boolean>;
   /**
-   * Removes the binding and anything spent for it. Called whenever Better Auth deletes the
-   * session: sign-out, revocation, a deleted user, or an expired session it comes across.
-   * Better Auth leaves sessions that expire unseen in place, so prune bindings whose
-   * session is gone the same way you prune sessions.
+   * Removes the binding and anything spent for it. Called from Better Auth's session delete
+   * hook: sign-out, revocation, a deleted user, or an expired session it comes across. A
+   * bulk delete runs that hook only for its first `advanced.database.defaultFindManyLimit`
+   * sessions (100 by default), and sessions that expire unseen get none, so prune bindings
+   * whose session is gone or expired the same way you prune sessions.
    */
   delete(sessionId: string): Promise<void>;
 }
