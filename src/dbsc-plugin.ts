@@ -1494,6 +1494,11 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             // keeps one DBSC session per site and identifier, so registering it would replace
             // the admin's own, and `admin_session` could no longer be proven.
             if (issued.session.impersonatedBy) return;
+            // `oauthPopup()` also hands the session to the page that opened the popup, which
+            // sends it as `Authorization: Bearer` from a cross-site iframe, where the bound
+            // cookie can't go. The server can't tell that page from a top-level one, and a
+            // binding would lock it out, so the session stays unbound.
+            if (await completesOAuthPopup(ctx)) return;
             if (config.shouldRegister && !(await config.shouldRegister(ctx))) return;
 
             const challenge = await createDbscChallenge({
@@ -1610,6 +1615,22 @@ async function readAdminSession(
   const value = await ctx.getSignedCookie(cookie, ctx.context.secret);
   const token = typeof value === "string" ? value.split(":")[0] : undefined;
   return token ? { cookie, token } : null;
+}
+
+/**
+ * Whether `oauthPopup()` completes this request in its popup and posts the session token to
+ * the page that opened it. Read the way its own after hook reads it: an OAuth callback that
+ * carries its signed marker cookie.
+ */
+async function completesOAuthPopup(ctx: HookContext): Promise<boolean> {
+  if (!ctx.context.hasPlugin("oauth-popup")) return false;
+  if (!ctx.path?.startsWith("/callback/") && !ctx.path?.startsWith("/oauth2/callback/"))
+    return false;
+  // Imported here, so apps without `oauthPopup()` don't load every Better Auth plugin. Apps
+  // with it have already loaded this module, the only one that exports `oauthPopup()`.
+  const { POPUP_MARKER_COOKIE } = await import("better-auth/plugins");
+  const marker = ctx.context.createAuthCookie(POPUP_MARKER_COOKIE).name;
+  return !!(await ctx.getSignedCookie(marker, ctx.context.secret));
 }
 
 /**
