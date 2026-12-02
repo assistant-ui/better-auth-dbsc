@@ -18,8 +18,11 @@ import {
   jwt,
   magicLink,
   multiSession,
+  OAUTH_POPUP_DATA_ELEMENT_ID,
+  oauthPopup,
   oneTimeToken,
   openAPI,
+  POPUP_MARKER_COOKIE,
   twoFactor,
 } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
@@ -752,6 +755,7 @@ describe("enforcement", () => {
 });
 
 const SESSION_COOKIE = "better-auth.session_token";
+const POPUP_COOKIE = `better-auth.${POPUP_MARKER_COOKIE}`;
 
 /** The signed session token in a jar, as `bearer()` hands it out in `set-auth-token`. */
 const tokenOf = (browser: Browser) => decodeURIComponent(browser.cookies.get(SESSION_COOKIE)!);
@@ -877,6 +881,52 @@ describe("which sessions are offered DBSC", () => {
     expect(switched.headers.get("secure-session-registration")).toBeNull();
   });
 
+  /** An OAuth provider whose token and user info endpoints answer without a network. */
+  const idp = () =>
+    genericOAuth({
+      config: [
+        {
+          providerId: "idp",
+          clientId: "client",
+          clientSecret: "secret",
+          authorizationUrl: "https://idp.example.com/authorize",
+          tokenUrl: "https://idp.example.com/token",
+          getToken: async () => ({ accessToken: "idp-access-token" }),
+          getUserInfo: async () => ({
+            id: "idp-user",
+            email: "oauth@example.com",
+            emailVerified: true,
+            name: "OAuth User",
+          }),
+        },
+      ],
+    });
+  const withOAuthPopup = () => ({
+    plugins: [idp(), oauthPopup(), bearer()],
+    trustedOrigins: [ORIGIN],
+  });
+
+  /** Signs `browser` in through `idp()` by redirect, and returns the callback's response. */
+  async function oauthCallback(browser: Browser) {
+    const started = await browser.post("/sign-in/social", {
+      provider: "idp",
+      callbackURL: "/dashboard",
+    });
+    const state = new URL((await started.json()).url).searchParams.get("state");
+    const response = await browser.fetch(`/callback/idp?code=idp-code&state=${state}`);
+    expect(new URL(response.headers.get("location")!, ORIGIN).pathname).toBe("/dashboard");
+    return response;
+  }
+
+  /** Opens `oauthPopup()`'s sign-in in `popup`, as `signIn.popup` does, up to the IdP. */
+  async function startPopup(popup: Browser) {
+    const started = await popup.fetch(
+      `/oauth-popup/start?provider=idp&popupOrigin=${encodeURIComponent(ORIGIN)}&popupNonce=n1`,
+    );
+    expect(started.status).toBe(302);
+    return new URL(started.headers.get("location")!).searchParams.get("state");
+  }
+
   /** Each signs a new browser in a different way, and returns the response that did it. */
   const signIns: Record<string, () => Promise<{ browser: Browser; response: Response }>> = {
     "an email sign-in": async () => {
@@ -887,40 +937,24 @@ describe("which sessions are offered DBSC", () => {
       return { browser, response: await browser.signIn(email) };
     },
     "an OAuth callback": async () => {
-      const { auth } = await createTestAuth(
-        {},
-        {
-          plugins: [
-            genericOAuth({
-              config: [
-                {
-                  providerId: "idp",
-                  clientId: "client",
-                  clientSecret: "secret",
-                  authorizationUrl: "https://idp.example.com/authorize",
-                  tokenUrl: "https://idp.example.com/token",
-                  getToken: async () => ({ accessToken: "idp-access-token" }),
-                  getUserInfo: async () => ({
-                    id: "idp-user",
-                    email: "oauth@example.com",
-                    emailVerified: true,
-                    name: "OAuth User",
-                  }),
-                },
-              ],
-            }),
-          ],
-        },
-      );
+      const { auth } = await createTestAuth({}, { plugins: [idp()] });
       const browser = new Browser(auth);
-      const started = await browser.post("/sign-in/social", {
-        provider: "idp",
-        callbackURL: "/dashboard",
-      });
-      const state = new URL((await started.json()).url).searchParams.get("state");
-      const response = await browser.fetch(`/callback/idp?code=idp-code&state=${state}`);
-      expect(new URL(response.headers.get("location")!, ORIGIN).pathname).toBe("/dashboard");
-      return { browser, response };
+      return { browser, response: await oauthCallback(browser) };
+    },
+    "an OAuth callback by redirect, with oauthPopup() installed": async () => {
+      const { auth } = await createTestAuth({}, withOAuthPopup());
+      const browser = new Browser(auth);
+      return { browser, response: await oauthCallback(browser) };
+    },
+    // `oauthPopup()`'s marker cookie lives 10 minutes and only its callback clears it.
+    "an email sign-in after a popup sign-in was closed at the IdP": async () => {
+      const { auth } = await createTestAuth({}, withOAuthPopup());
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      await new Browser(auth).signUp(email);
+      const browser = new Browser(auth);
+      await startPopup(browser);
+      expect(browser.cookies.has(POPUP_COOKIE)).toBe(true);
+      return { browser, response: await browser.signIn(email) };
     },
     "a magic link": async () => {
       let token = "";
@@ -984,6 +1018,49 @@ describe("which sessions are offered DBSC", () => {
     const device = await Device.create();
     const register = await browser.register(await device.registrationProof(challengeFrom(offered)));
     expect(register.status).toBe(200);
+    expect(await browser.status()).toBe("bound");
+  });
+
+  // `oauthPopup()` posts the session token to the page that opened the popup. An opener in a
+  // cross-site iframe sends it as `Authorization: Bearer`, without the popup's cookies, and
+  // the server can't tell that opener from a top-level one.
+  it.each([false, true])(
+    "does not offer DBSC for a session oauthPopup() hands to the page that opened the popup, dbscLast: %s",
+    async (dbscLast) => {
+      const { auth } = await createTestAuth({}, withOAuthPopup(), { dbscLast });
+      const popup = new Browser(auth);
+      const state = await startPopup(popup);
+      const completion = await popup.fetch(`/callback/idp?code=idp-code&state=${state}`);
+      expect(completion.status).toBe(200);
+      const data = new RegExp(`id="${OAUTH_POPUP_DATA_ELEMENT_ID}">(.*?)</script>`).exec(
+        await completion.text(),
+      )![1]!;
+      const { token } = JSON.parse(data) as { token: string };
+      // Chrome registers any session it's offered.
+      if (completion.headers.has("secure-session-registration")) await bindFrom(popup, completion);
+
+      const opener = await new Browser(auth).fetch("/get-session", {
+        headers: { authorization: `Bearer ${decodeURIComponent(token)}` },
+      });
+      expect(opener.status).toBe(200);
+      expect((await opener.json()).user.email).toBe("oauth@example.com");
+      expect(completion.headers.get("secure-session-registration")).toBeNull();
+      expect(completion.headers.get("sec-session-registration")).toBeNull();
+      expect(await popup.status()).toBe("unbound");
+    },
+  );
+
+  it("offers DBSC for an OAuth callback that carries oauthPopup()'s marker once oauthPopup() is removed", async () => {
+    const before = await createTestAuth({}, withOAuthPopup());
+    const opened = new Browser(before.auth);
+    await startPopup(opened);
+    // The same secret, so the marker still verifies, but nothing completes a popup now.
+    const { auth } = await createTestAuth({}, { plugins: [idp()] });
+    const browser = new Browser(auth);
+    browser.cookies.set(POPUP_COOKIE, opened.cookies.get(POPUP_COOKIE)!);
+
+    const response = await oauthCallback(browser);
+    await bindFrom(browser, response);
     expect(await browser.status()).toBe("bound");
   });
 
