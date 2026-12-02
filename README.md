@@ -143,7 +143,7 @@ npx @better-auth/cli generate   # or: npx @better-auth/cli migrate
 
 The SQLite output is checked in at [`migrations/sqlite/0001_dbsc_session.sql`](migrations/sqlite/0001_dbsc_session.sql) and regenerated with `pnpm generate:migrations`. Rename the model or its fields with `schema`, for example `dbsc({ schema: { dbscSession: { modelName: "dbsc_session" } } })`.
 
-To keep bindings somewhere else, such as Redis, KV, or an existing table, pass a [`store`](#store).
+To keep bindings somewhere else, such as Redis, KV, or an existing table, pass a [`store`](#store). `dbsc()` then declares no table.
 
 ## Options
 
@@ -204,7 +204,7 @@ BetterAuthError: Invalid dbsc() options:
 | `shouldRegister` | Decides per sign-in whether to offer DBSC, for example only for some users. It runs only for a session the request created, not one it refreshed or switched to. Return `false` to skip. |
 | `now` | The clock in milliseconds, for tests. |
 | `store` | A `DbscStore`, or `(ctx) => DbscStore`, to keep bindings outside the default table. See [Store](#store). |
-| `schema` | Renames the `dbscSession` model or its fields. |
+| `schema` | Renames the default store's `dbscSession` model or its fields. |
 | `advanced.sessionIdentifier` | The browser keys DBSC sessions by site and this value. One value per app means a new sign-in replaces the old DBSC session instead of adding another. Give apps that share a site different values. |
 | `advanced.allowedRefreshInitiators` | Hosts whose links and redirects may trigger a refresh, besides the session's own origin (or its site, with `scope.includeSite`). Browsers compare each entry to the requesting page's host: `*` matches any host, `*.example.com` matches subdomains of `example.com` but not `example.com` itself, and any other entry must equal the host, lowercase, with no scheme, port, or path. Write `idp.example.com`, not `https://idp.example.com`. An entry no host can match makes `dbsc()` refuse to start, with the corrected form in the error. `["*"]` lets a user coming back from an OAuth provider arrive signed in. `[]` adds no hosts. |
 | `advanced.headers` | `"standard"` sends `Secure-Session-*`, from the W3C draft and shipping Chrome. `"legacy"` sends `Sec-Session-*`, from the origin trial. `"both"` sends both. Request headers are always read under both names. |
@@ -430,6 +430,18 @@ With `onEvent` set, `find` can run inside a Better Auth transaction. The session
 
 If sessions live only in `secondaryStorage`, the default store refuses to start, because its rows reference `session.id`. Set `session.storeSessionInDatabase: true` or pass a `store`.
 
+Without `database`, the default store refuses to start too. Better Auth then keeps its tables in the memory of each process, so a session bound on one instance would count as unbound on the others, which would accept a copy of its session cookie. Set `database`, or pass a `store` that every instance shares.
+
+With a custom `store`, `dbsc()` declares no `dbscSession` table, so migrations don't create one and nothing references `session`. A table an earlier migration created stays, because Better Auth's migrate never drops one. A store that keeps using that table, such as one built on `createAdapterDbscStore`, has to declare it, because Better Auth's adapter only reads models a plugin declares. Without that, every request that carries a session fails with `Model "dbscSession" not found in schema`:
+
+```ts
+import { dbsc, dbscSchema } from "@assistant-ui/better-auth-dbsc";
+
+plugins: [dbsc({ store }), { id: "dbsc-session-table", schema: structuredClone(dbscSchema) }],
+```
+
+Pass a copy, not `dbscSchema` itself: Better Auth 1.7.0 writes into the schema a plugin gives it, such as the resolved name of a renamed `session` model, and every other user of `dbscSchema` in the process would see the change.
+
 ## Client
 
 The browser drives DBSC by itself. The client plugin adds types, the error codes, `getStatus`, and the [`freshProof`](#freshproof-sensitive-actions) retry:
@@ -512,6 +524,7 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 - **One bound account per browser.** With `multiSession()`, only the latest account to register stays bound in a browser. Every request then reports each other bound account as `credential_missing` with `via: "multi-session"`, so don't alert on that `via` alone.
 - **DBSC requests are limited per session, not per address.** Better Auth's limiter counts requests by address before it knows their session, so a flood from an address the browser shares, or in production from any client without a usable `x-forwarded-for`, would refuse the browser's refresh and registration. `/dbsc/register` and `/dbsc/refresh` skip it, unless your `rateLimit.customRules` names them. A request without a valid session cookie reads nothing from the database. One with a live session cookie but no challenge issued for that session isn't counted and costs no more reads than `/get-session` with that cookie, and refresh answers it with a challenge. So a copied session cookie can use up its session's budget, and the owner's refreshes then get `429` until the copy stops. Meanwhile the owner's bound cookie lapses and the browser reads as signed out. Nothing is revoked, and the binding still refuses the copy.
 - **DBSC requests skip Better Auth's origin check.** The browser's registration and refresh requests aren't guaranteed to carry `Origin`. On those two endpoints the CSRF defense is the signed proof over a server challenge, and refresh also requires the `Sec-Secure-Session-Id` header, which a page can't send cross-site without a preflight.
+- **No stateless mode.** Without `database` or `secondaryStorage`, Better Auth keeps sessions only in the cookie cache and in the memory of the process that created them. `dbsc()` looks up each request's session on the server, so every other instance, and the same one after a restart, would sign them out. It refuses to start there instead: set `database`.
 - **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on, and with `enforcement.enabled: false` too, where it only reports. Each `multiSession()` or `admin_session` cookie adds two more, and so does a session that an earlier hook cached from somewhere the request doesn't carry a session token, such as an API key. Without `multiSession()` installed, `_multi-` cookies cost nothing: nothing else in Better Auth reads them, so the check skips them.
 - **Only a session the request created, and set as the session cookie, is offered DBSC.** A session reached through `multiSession()`'s `/multi-session/set-active` or `oneTimeToken()`'s `/one-time-token/verify` stays unbound until the user signs in again in that browser. So does a session an endpoint creates in place of the unbound one it was called with, such as `twoFactor()`'s enable or disable, or `/change-password` with `revokeOtherSessions`. Signing in again still gets an offer, though `multiSession()` then deletes the browser's older session of that user. A session handed out only as a token, such as `deviceAuthorization()`'s `access_token`, is never bound, so `unbound: "deny"` refuses it over `Authorization: Bearer` too.
 - **Sign-ins through `oauthPopup()` aren't bound.** Its callback sets the session cookie in the popup and also posts the session token to the page that opened it. A page in a cross-site iframe sends that token as `Authorization: Bearer` without the popup's cookies, so a bound session would refuse every one of its calls. The server can't tell an embedded page from a top-level one, so no session `oauthPopup()` completes is offered DBSC, and a copy of it works elsewhere, as in a browser without DBSC. An app whose pages are never embedded loses the binding for popup sign-ins too, and no option brings it back, because `shouldRegister` can only skip an offer. A redirect sign-in through `signIn.social` is still offered DBSC with `oauthPopup()` installed.

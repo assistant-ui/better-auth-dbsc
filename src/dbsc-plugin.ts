@@ -264,11 +264,13 @@ export interface DbscOptions {
   /** The clock, in milliseconds. For tests. */
   now?: () => number;
   /**
-   * Where bindings live. Defaults to a `dbscSession` table through Better Auth's adapter.
-   * Pass a store, or a function that builds one from Better Auth's context.
+   * Where bindings live. Defaults to a `dbscSession` table through Better Auth's adapter,
+   * which needs `database`. Pass a store, or a function that builds one from Better Auth's
+   * context. With a store, dbsc() declares no table. Without `database`, every instance has
+   * to share it.
    */
   store?: DbscStore | ((context: AuthContext) => DbscStore);
-  /** Rename the `dbscSession` model or its fields. */
+  /** Rename the default store's `dbscSession` model or its fields. */
   schema?: InferOptionSchema<typeof dbscSchema>;
   /** Protocol details. The defaults suit almost every app. */
   advanced?: {
@@ -1032,9 +1034,35 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   return {
     id: "dbsc",
     version: packageJson.version,
-    schema: mergeSchema(dbscSchema, options?.schema),
+    // Only the default store keeps bindings in `dbscSession`. A custom store gets no table,
+    // so nothing references a `session` table that may not exist. Better Auth 1.7.0 writes
+    // into the schema it's given, in `mergeSchema` and when it migrates, so each dbsc() gets
+    // its own copy and the exported `dbscSchema` never changes.
+    schema: config.store ? undefined : mergeSchema(structuredClone(dbscSchema), options?.schema),
 
     init(ctx) {
+      // Better Auth's stateless mode keeps sessions in the cookie cache and in the memory of
+      // the process that created them, so `stateFor` would find none on any other instance.
+      if (!ctx.options.database && !ctx.options.secondaryStorage) {
+        throw new BetterAuthError(
+          "dbsc() looks up each request's session on the server, but there is no `database` or " +
+            "`secondaryStorage`, so sessions live only in the cookie cache and in the memory of " +
+            "the process that created them. Every other instance, and this one after a restart, " +
+            "would sign them out. Set `database`.",
+        );
+      }
+      // Without `database`, Better Auth gives each process its own memory adapter, so the default
+      // store's bindings would stay on the instance that made them. This comes before the
+      // `secondaryStorage` check, whose `storeSessionInDatabase` wouldn't help here.
+      if (!config.store && !ctx.options.database) {
+        throw new BetterAuthError(
+          "dbsc() keeps bindings in a `dbscSession` table through Better Auth's adapter, but " +
+            "there is no `database`, so Better Auth keeps that table in the memory of each " +
+            "process. A session bound on one instance would count as unbound on every other, and " +
+            "on this one after a restart, so a copy of its session cookie would work there " +
+            "without the bound cookie. Set `database`, or pass a `store` that every instance shares.",
+        );
+      }
       if (
         !config.store &&
         ctx.options.secondaryStorage &&

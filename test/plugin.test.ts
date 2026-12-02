@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
+import { betterAuth, type BetterAuthOptions, type BetterAuthPlugin } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
 import {
   APIError,
   createAuthEndpoint,
@@ -12,6 +15,7 @@ import {
   sessionMiddleware,
 } from "better-auth/api";
 import { parseSetCookieHeader } from "better-auth/cookies";
+import { getMigrations } from "better-auth/db/migration";
 import {
   admin,
   anonymous,
@@ -37,6 +41,7 @@ import {
   createMemoryDbscStore,
   dbsc,
   DBSC_ERROR_CODES,
+  dbscSchema,
   resolveDbscOptions,
   type DbscCarrier,
   type DbscEvent,
@@ -228,20 +233,24 @@ describe("registration", () => {
     const bothReady = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const { auth, database } = await createTestAuth({
-      onEvent: (event) => void events.push(event.type),
-      store: (ctx) => {
-        const store = createAdapterDbscStore(ctx.adapter as unknown as DbscStoreAdapter);
-        return {
-          ...store,
-          async bind(binding) {
-            if (++bindAttempts === 2) release();
-            await bothReady;
-            return store.bind(binding);
-          },
-        };
+    const { auth, database } = await createTestAuth(
+      {
+        onEvent: (event) => void events.push(event.type),
+        store: (ctx) => {
+          const store = createAdapterDbscStore(ctx.adapter as unknown as DbscStoreAdapter);
+          return {
+            ...store,
+            async bind(binding) {
+              if (++bindAttempts === 2) release();
+              await bothReady;
+              return store.bind(binding);
+            },
+          };
+        },
       },
-    });
+      // A custom store gets no table from dbsc(), so this one declares the table it uses.
+      { plugins: [{ id: "dbsc-session-table", schema: structuredClone(dbscSchema) }] },
+    );
     const browser = new Browser(auth);
     const registration = await browser.signUp();
     const device = await Device.create();
@@ -2890,9 +2899,8 @@ describe("store", () => {
     const session = await browser.getSession();
 
     expect(store.bindings.get(session?.session.id as string)?.thumbprint).toBeTypeOf("string");
-    expect(
-      (database.prepare('select count(*) as n from "dbscSession"').get() as { n: number }).n,
-    ).toBe(0);
+    // The store owns its bindings, so dbsc() adds no table.
+    expect(tableNames(database)).not.toContain("dbscSession");
     browser.cookies.delete(BOUND_COOKIE);
     expect(await browser.getSession()).toBeNull();
     expect((await refreshLikeChrome(browser, device)).status).toBe(200);
@@ -2934,26 +2942,223 @@ describe("store", () => {
   });
 
   it("refuses to start when sessions live only in secondary storage", async () => {
-    const memory = new Map<string, string>();
-    const secondaryStorage = {
-      get: (key: string) => memory.get(key) ?? null,
-      set: (key: string, value: string) => void memory.set(key, value),
-      delete: (key: string) => void memory.delete(key),
-      getAndDelete: (key: string) => {
-        const value = memory.get(key) ?? null;
-        memory.delete(key);
-        return value;
-      },
-      increment: (key: string) => {
-        const next = Number(memory.get(key) ?? 0) + 1;
-        memory.set(key, String(next));
-        return next;
-      },
-    };
-    const { auth } = await createTestAuth({}, { secondaryStorage });
+    const { auth } = await createTestAuth({}, { secondaryStorage: memorySecondaryStorage() });
     await expect(auth.$context).rejects.toThrow(/storeSessionInDatabase/);
   });
+
+  it("adds no table with a custom store, so sessions can live only in secondary storage", async () => {
+    const store = createMemoryDbscStore();
+    const { auth, database } = await createTestAuth(
+      { store },
+      { secondaryStorage: memorySecondaryStorage(), user: { deleteUser: { enabled: true } } },
+    );
+    const { browser, register } = await signUpAndBind(auth);
+    expect(register.status).toBe(200);
+    expect(store.bindings.size).toBe(1);
+    expect((await browser.post("/delete-user", {})).status).toBe(200);
+    expect((database.prepare('select count(*) as n from "user"').get() as { n: number }).n).toBe(0);
+    // Better Auth creates no `session` table here, so a `dbscSession` table would reference
+    // one that doesn't exist, and deleting a user would fail on it.
+    expect(tableNames(database)).not.toContain("session");
+    expect(tableNames(database)).not.toContain("dbscSession");
+  });
+
+  it("keeps the dbscSession table for a custom store that declares it", async () => {
+    const { auth, database } = await createTestAuth(
+      { store: (ctx) => createAdapterDbscStore(ctx.adapter as unknown as DbscStoreAdapter) },
+      { plugins: [{ id: "dbsc-session-table", schema: structuredClone(dbscSchema) }] },
+    );
+    expect((await signUpAndBind(auth)).register.status).toBe(200);
+    expect(
+      (database.prepare('select count(*) as n from "dbscSession"').get() as { n: number }).n,
+    ).toBe(1);
+  });
+
+  it("declares the dbscSession table, renamed by `schema`, for the default store", async () => {
+    expect(dbsc().schema).toEqual(dbscSchema);
+    // Its own copy: Better Auth 1.7.0 writes into the schema a plugin gives it.
+    expect(dbsc().schema).not.toBe(dbscSchema);
+    expect(dbsc({ store: createMemoryDbscStore() }).schema).toBeUndefined();
+    expect(dbsc({ store: () => createMemoryDbscStore() }).schema).toBeUndefined();
+
+    const { auth, database } = await createTestAuth({
+      schema: { dbscSession: { modelName: "dbsc_session", fields: { sessionId: "session_id" } } },
+    });
+    const { browser, device } = await signUpAndBind(auth);
+    expect(tableNames(database)).not.toContain("dbscSession");
+    expect(database.prepare('select "session_id" from "dbsc_session"').all()).toHaveLength(1);
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    // The rename stays with that instance.
+    expect(dbscSchema.dbscSession).not.toHaveProperty("modelName");
+    expect(dbscSchema.dbscSession.fields.sessionId).not.toHaveProperty("fieldName");
+  });
+
+  it("migrates the default table exactly as the checked-in SQL says", async () => {
+    // What scripts/generate-migrations.ts writes: the SQL dbsc() adds to Better Auth's.
+    const base = {
+      database: new DatabaseSync(":memory:"),
+      secret: "x".repeat(32),
+      baseURL: ORIGIN,
+    } satisfies BetterAuthOptions;
+    await (await getMigrations(base)).runMigrations();
+    const sql = await (await getMigrations({ ...base, plugins: [dbsc()] })).compileMigrations();
+    expect(
+      `-- Generated by scripts/generate-migrations.ts. Do not edit by hand.\n${sql.trim()}\n`,
+    ).toBe(
+      readFileSync(new URL("../migrations/sqlite/0001_dbsc_session.sql", import.meta.url), "utf8"),
+    );
+  });
+
+  // Without either, Better Auth keeps sessions in the cookie cache and in the memory of the
+  // process that created them. Another instance, or this one after a restart, finds no
+  // session, and the check would sign every user out.
+  it("refuses to start without a database or secondary storage", async () => {
+    const stateless = (options: DbscOptions) =>
+      betterAuth({
+        baseURL: ORIGIN,
+        secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+        emailAndPassword: { enabled: true },
+        logger: { disabled: true },
+        plugins: [dbsc(options)],
+      }).$context;
+    await expect(stateless({})).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: dbsc() looks up each request's session on the server, but there is no \`database\` or \`secondaryStorage\`, so sessions live only in the cookie cache and in the memory of the process that created them. Every other instance, and this one after a restart, would sign them out. Set \`database\`.]`,
+    );
+    // A custom store holds bindings, not sessions.
+    await expect(stateless({ store: createMemoryDbscStore() })).rejects.toThrow(
+      /no `database` or `secondaryStorage`/,
+    );
+  });
+
+  it("starts on a memory adapter passed as the database, or with sessions in both stores", async () => {
+    // Passed on purpose, it is the database: Better Auth treats it like any other adapter.
+    const memory = betterAuth({
+      baseURL: ORIGIN,
+      secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+      database: memoryAdapter({
+        user: [],
+        session: [],
+        account: [],
+        verification: [],
+        dbscSession: [],
+      }),
+      emailAndPassword: { enabled: true },
+      advanced: { disableOriginCheck: false },
+      logger: { disabled: true },
+      plugins: [dbsc()],
+    });
+    // `signUpAndBind` is typed for the options `createTestAuth` passes.
+    const onMemory = await signUpAndBind(memory as never);
+    expect(onMemory.register.status).toBe(200);
+    expect(await onMemory.browser.status()).toBe("bound");
+
+    const { auth } = await createTestAuth(
+      {},
+      { secondaryStorage: memorySecondaryStorage(), session: { storeSessionInDatabase: true } },
+    );
+    const inBoth = await signUpAndBind(auth);
+    expect(inBoth.register.status).toBe(200);
+    expect(await inBoth.browser.status()).toBe("bound");
+  });
+
+  // Without `database`, Better Auth gives each process its own memory adapter, and the default
+  // store keeps bindings through it. A session bound on one instance would count as unbound on
+  // every other, and on the same one after a restart, so a copy of its session cookie would work
+  // there without the bound cookie.
+  it("refuses to start the default store without a database, even with shared secondary storage", async () => {
+    const shared = memorySecondaryStorage();
+    await expect(
+      sharingSessions(shared, dbsc()).$context,
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: dbsc() keeps bindings in a \`dbscSession\` table through Better Auth's adapter, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A session bound on one instance would count as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or pass a \`store\` that every instance shares.]`,
+    );
+    // Ahead of the `storeSessionInDatabase` refusal, whose advice doesn't help without a database.
+    await expect(sharingSessions(shared, dbsc(), { session: {} }).$context).rejects.toThrow(
+      /no `database`, so Better Auth keeps that table/,
+    );
+    // Without `secondaryStorage` too, it's stateless, and gets that refusal instead.
+    await expect(sharingSessions(undefined, dbsc()).$context).rejects.toThrow(
+      /no `database` or `secondaryStorage`/,
+    );
+  });
+
+  it("starts without a database on a store every instance shares, or on a memory adapter passed as the database", async () => {
+    const shared = memorySecondaryStorage();
+    const store = createMemoryDbscStore();
+    const first = sharingSessions(shared, dbsc({ store }));
+    const second = sharingSessions(shared, dbsc({ store }));
+    // `signUpAndBind` and `Browser` are typed for the options `createTestAuth` passes.
+    const { browser, register } = await signUpAndBind(first as never);
+    expect(register.status).toBe(200);
+    // The second instance finds the binding the first made, so it wants the bound cookie too.
+    const copy = new Browser(second as never);
+    for (const [name, value] of browser.cookies) copy.cookies.set(name, value);
+    expect(await copy.getSession()).not.toBeNull();
+    copy.cookies.delete(BOUND_COOKIE);
+    expect(await copy.getSession()).toBeNull();
+
+    // Passed on purpose, it is the database, as with any other adapter.
+    const onMemory = sharingSessions(shared, dbsc(), {
+      database: memoryAdapter({
+        user: [],
+        session: [],
+        account: [],
+        verification: [],
+        dbscSession: [],
+      }),
+    });
+    const bound = await signUpAndBind(onMemory as never);
+    expect(bound.register.status).toBe(200);
+    expect(await bound.browser.status()).toBe("bound");
+  });
 });
+
+/**
+ * Better Auth with sessions in `secondaryStorage` and the database, and no `database` unless
+ * `extra` sets one. Instances given the same storage share sessions, as behind a load balancer.
+ */
+function sharingSessions(
+  secondaryStorage: BetterAuthOptions["secondaryStorage"],
+  plugin: BetterAuthPlugin,
+  extra: Partial<BetterAuthOptions> = {},
+) {
+  return betterAuth({
+    baseURL: ORIGIN,
+    secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+    secondaryStorage,
+    session: { storeSessionInDatabase: true },
+    emailAndPassword: { enabled: true },
+    advanced: { disableOriginCheck: false },
+    logger: { disabled: true },
+    plugins: [plugin],
+    ...extra,
+  });
+}
+
+/** Better Auth's `secondaryStorage`, in process memory. */
+function memorySecondaryStorage() {
+  const memory = new Map<string, string>();
+  return {
+    get: (key: string) => memory.get(key) ?? null,
+    set: (key: string, value: string) => void memory.set(key, value),
+    delete: (key: string) => void memory.delete(key),
+    getAndDelete: (key: string) => {
+      const value = memory.get(key) ?? null;
+      memory.delete(key);
+      return value;
+    },
+    increment: (key: string) => {
+      const next = Number(memory.get(key) ?? 0) + 1;
+      memory.set(key, String(next));
+      return next;
+    },
+  };
+}
+
+function tableNames(database: DatabaseSync) {
+  const rows = database.prepare("select name from sqlite_master where type = 'table'").all();
+  return (rows as { name: string }[]).map(({ name }) => name);
+}
 
 describe("freshProof", () => {
   it("makes a bound session prove itself again before a sensitive action", async () => {
