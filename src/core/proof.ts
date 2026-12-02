@@ -26,10 +26,11 @@ interface BaseVerifyInput {
   /** The challenge the server issued. The proof's `jti` must equal it. */
   challenge: string;
   /**
-   * Origin the proof is for, e.g. `https://app.example.com`. When the JWT carries `aud`,
-   * every audience must be a URL on this origin. Omit to skip the audience check.
+   * Origin the proof is for, e.g. `https://app.example.com`, or a list of them. When the JWT
+   * carries `aud`, every audience must be a URL on one of these origins. Omit to skip the
+   * audience check.
    */
-  expectedOrigin?: string;
+  expectedOrigin?: string | readonly string[];
 }
 
 export interface VerifyRegistrationProofInput extends BaseVerifyInput {
@@ -261,15 +262,18 @@ function checkClaims(claims: DbscProofClaims, input: BaseVerifyInput): void {
     );
   }
   if (input.expectedOrigin === undefined || claims.aud === undefined) return;
+  const expected =
+    typeof input.expectedOrigin === "string" ? [input.expectedOrigin] : input.expectedOrigin;
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   if (audiences.length === 0) {
     throw new DbscError("AUDIENCE_MISMATCH", "A present DBSC `aud` must name an audience.");
   }
   for (const audience of audiences) {
-    if (typeof audience !== "string" || originOf(audience) !== input.expectedOrigin) {
+    const origin = typeof audience === "string" ? originOf(audience) : null;
+    if (origin === null || !expected.includes(origin)) {
       throw new DbscError(
         "AUDIENCE_MISMATCH",
-        `The DBSC proof's \`aud\` ${JSON.stringify(audience)} is not on ${input.expectedOrigin}.`,
+        `The DBSC proof's \`aud\` ${JSON.stringify(audience)} is not on ${expected.join(" or ")}.`,
       );
     }
   }

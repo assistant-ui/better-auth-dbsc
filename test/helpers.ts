@@ -58,14 +58,18 @@ type Auth = Awaited<ReturnType<typeof createTestAuth>>["auth"];
 export class Browser {
   readonly cookies = new Map<string, string>();
 
-  constructor(private readonly auth: Auth) {}
+  constructor(
+    private readonly auth: Auth,
+    /** Where the browser calls Better Auth, which can differ from its `baseURL`. */
+    readonly base = BASE,
+  ) {}
 
   get cookieHeader() {
     return [...this.cookies].map(([name, value]) => `${name}=${value}`).join("; ");
   }
 
   fetch(path: string, init: RequestInit = {}): Promise<Response> {
-    return this.send(new Request(`${BASE}${path}`, init));
+    return this.send(new Request(`${this.base}${path}`, init));
   }
 
   /** Sends `request` with this jar's cookies to `handler`, and keeps the cookies it sets. */
@@ -103,7 +107,7 @@ export class Browser {
   post(path: string, body: unknown) {
     return this.fetch(path, {
       method: "POST",
-      headers: { "content-type": "application/json", origin: ORIGIN },
+      headers: { "content-type": "application/json", origin: new URL(this.base).origin },
       body: JSON.stringify(body),
     });
   }
