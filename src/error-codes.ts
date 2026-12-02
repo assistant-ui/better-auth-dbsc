@@ -10,6 +10,7 @@ export const DBSC_ERROR_CODES = defineErrorCodes({
   DBSC_BOUND_TO_OTHER_KEY: "This session is bound to another device key",
   DBSC_SESSION_ID_REQUIRED: "A DBSC refresh needs a `Sec-Secure-Session-Id` header",
   DBSC_CHALLENGE_REQUIRED: "Sign the new DBSC challenge and retry",
+  DBSC_RATE_LIMITED: "Too many DBSC requests for this session. Try again later",
   DBSC_CREDENTIAL_REQUIRED:
     "This request carries a device-bound session without its device credential",
   DBSC_FRESH_PROOF_REQUIRED: "Confirm this device and try again",

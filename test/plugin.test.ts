@@ -1,4 +1,7 @@
+import { execFile } from "node:child_process";
 import { createHmac } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import {
   APIError,
@@ -41,6 +44,7 @@ import {
   type DbscStoreAdapter,
 } from "../src/index.ts";
 import {
+  BASE,
   BOUND_COOKIE,
   Browser,
   challengeFrom,
@@ -3660,26 +3664,274 @@ describe("threat model", () => {
 });
 
 describe("rateLimit", () => {
-  it("limits register and refresh through Better Auth's limiter", async () => {
-    const { auth } = await createTestAuth(
-      { rateLimit: { window: 60, max: 2 } },
-      { rateLimit: { enabled: true, storage: "memory" } },
+  type Auth = Awaited<ReturnType<typeof createTestAuth>>["auth"];
+  type Storage = "memory" | "database" | "secondary-storage" | "custom";
+
+  /** Better Auth's limiter, on, keeping its counts in `storage`. */
+  const limiter = (storage: Storage): Partial<BetterAuthOptions> => {
+    if (storage === "memory" || storage === "database")
+      return { rateLimit: { enabled: true, storage } };
+    const counts = new Map<string, number>();
+    const increment = (key: string) => {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      return counts.get(key)!;
+    };
+    if (storage === "custom") {
+      const consume = async (key: string, rule: { max: number }) =>
+        increment(key) <= rule.max
+          ? { allowed: true, retryAfter: null }
+          : { allowed: false, retryAfter: 7 };
+      return { rateLimit: { enabled: true, customStorage: { consume } } };
+    }
+    const values = new Map<string, string>();
+    return {
+      rateLimit: { enabled: true, storage },
+      session: { storeSessionInDatabase: true },
+      secondaryStorage: {
+        get: (key) => values.get(key) ?? null,
+        set: (key, value) => void values.set(key, value),
+        delete: (key) => void values.delete(key),
+        getAndDelete: (key) => {
+          const value = values.get(key) ?? null;
+          values.delete(key);
+          return value;
+        },
+        increment,
+      },
+    };
+  };
+
+  // Better Auth's memory limiter is shared by the whole process, so each test has its own address.
+  let lastOctet = 0;
+  const newAddress = () => `198.51.100.${++lastOctet}`;
+
+  /** Sends every request from `address`, like a browser behind an office's NAT. */
+  const behind = (browser: Browser, address: string) => {
+    const send = browser.send.bind(browser);
+    browser.send = (request, handler) => {
+      const headers = new Headers(request.headers);
+      headers.set("x-forwarded-for", address);
+      return send(new Request(request, { headers }), handler);
+    };
+    return browser;
+  };
+
+  /** `signUpAndBind`, from `address`. */
+  const bindFrom = async (auth: Auth, address = newAddress()) => {
+    const browser = behind(new Browser(auth), address);
+    const device = await Device.create();
+    const signUp = await browser.signUp();
+    const registration = challengeFrom(signUp.headers.get("secure-session-registration"));
+    const register = await browser.register(await device.registrationProof(registration));
+    return { browser, device, registration, register };
+  };
+
+  /** Requests with no session and no valid proof, `times` to each DBSC path. */
+  const flood = async (auth: Auth, times: number, headers: Record<string, string> = {}) => {
+    const statuses = new Set<number>();
+    for (const path of ["/dbsc/refresh", "/dbsc/register"]) {
+      for (let i = 0; i < times; i++) {
+        const request = new Request(`${BASE}${path}`, {
+          method: "POST",
+          headers: {
+            ...headers,
+            cookie: `${SESSION_COOKIE}=forged.c2lnbmF0dXJl`,
+            "sec-secure-session-id": '"better-auth"',
+            "secure-session-response": "a.b.c",
+          },
+        });
+        statuses.add((await auth.handler(request)).status);
+      }
+    }
+    return statuses;
+  };
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "does not let a flood from the browser's address refuse its refresh or registration (%s)",
+    async (storage) => {
+      const { auth, database } = await createTestAuth({ rateLimit: { max: 5 } }, limiter(storage));
+      const address = newAddress();
+      const { browser, device } = await bindFrom(auth, address);
+
+      const reads = vi.spyOn(database, "prepare");
+      // Past the session budget, and past Better Auth's default of 100 per 10 seconds.
+      const statuses = await flood(auth, 120, { "x-forwarded-for": address });
+      const flooded = reads.mock.calls.length;
+      reads.mockRestore();
+
+      browser.cookies.delete(BOUND_COOKIE);
+      const challenged = await browser.refresh();
+      expect(challenged.status).toBe(403);
+      const challenge = challengeFrom(challenged.headers.get("secure-session-challenge"));
+      expect((await browser.refresh(await device.refreshProof(challenge))).status).toBe(200);
+      expect(await browser.status()).toBe("bound");
+      const { browser: next, register } = await bindFrom(auth, address);
+      expect(register.status).toBe(200);
+      expect(await next.status()).toBe("bound");
+      // None of the flood was refused, and none of it read the database.
+      expect(statuses).toEqual(new Set([200, 401]));
+      expect(flooded).toBe(0);
+    },
+  );
+
+  it("does not let requests without a usable client address refuse a browser in production", async () => {
+    // In production Better Auth puts every request without a usable `x-forwarded-for` (none, or
+    // two entries without `trustedProxies`) in one bucket per path. Under Vitest that bucket is
+    // `127.0.0.1`, so this runs in a production process of its own.
+    const script = `
+      import { BASE, BOUND_COOKIE, Browser, challengeFrom, createTestAuth, signUpAndBind } from "./test/helpers.ts";
+      const { auth } = await createTestAuth({ rateLimit: { max: 5 } }, { rateLimit: { enabled: true } });
+      const { browser, device } = await signUpAndBind(auth);
+      for (const path of ["/dbsc/refresh", "/dbsc/register"])
+        for (const headers of [{}, { "x-forwarded-for": "192.0.2.1, 192.0.2.2" }])
+          for (let i = 0; i < 60; i++)
+            await auth.handler(new Request(BASE + path, { method: "POST", headers }));
+      browser.cookies.delete(BOUND_COOKIE);
+      const challenged = await browser.refresh();
+      const header = challenged.headers.get("secure-session-challenge");
+      const refresh = header
+        ? (await browser.refresh(await device.refreshProof(challengeFrom(header)))).status
+        : challenged.status;
+      const next = new Browser(auth);
+      const signUp = await next.signUp();
+      const proof = await device.registrationProof(challengeFrom(signUp.headers.get("secure-session-registration")));
+      const register = (await next.register(proof)).status;
+      console.log(JSON.stringify({ env: process.env.NODE_ENV, refresh, register, state: await next.status() }));
+    `;
+    const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "production" };
+    delete env.TEST;
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ["--experimental-transform-types", "--no-warnings", "--input-type=module", "-e", script],
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), env },
     );
-    const { browser } = await signUpAndBind(auth);
-    const statuses = [];
-    for (let i = 0; i < 3; i++) statuses.push((await browser.refresh()).status);
-    expect(statuses).toContain(429);
+    expect(JSON.parse(stdout)).toEqual({
+      env: "production",
+      refresh: 200,
+      register: 200,
+      state: "bound",
+    });
   });
 
+  it.each(["memory", "database"] as const)(
+    "refuses a session over its own budget with 429, and spends nothing (%s)",
+    async (storage) => {
+      const events: DbscEvent[] = [];
+      const { auth, clock } = await createTestAuth(
+        { rateLimit: { window: 60, max: 2 }, onEvent: (event) => void events.push(event) },
+        limiter(storage),
+      );
+      const { browser, device, registration, register } = await bindFrom(auth);
+
+      // Two tabs refreshing at once count as two: one spends the proof, the other is asked again.
+      clock.advance(1);
+      const proof = await device.refreshProof(
+        challengeFrom(register.headers.get("secure-session-challenge")),
+      );
+      const tabs = await Promise.all([browser.refresh(proof), browser.refresh(proof)]);
+      expect(tabs.map((response) => response.status).sort()).toEqual([200, 403]);
+      const challenge = challengeFrom(tabs[0]!.headers.get("secure-session-challenge"));
+
+      clock.advance(1);
+      events.length = 0;
+      const over = await device.refreshProof(challenge);
+      const refused = await browser.refresh(over);
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toMatchObject({ code: "DBSC_RATE_LIMITED" });
+      expect(refused.headers.get("x-retry-after")).toBe("59");
+      expect(refused.headers.getSetCookie()).toEqual([]);
+      // The proof was never checked, so nothing is reported, and the bound cookie stays.
+      expect(events).toEqual([]);
+      expect(await browser.status()).toBe("bound");
+      // A refresh without a proof isn't counted: the browser still gets a challenge.
+      expect((await browser.refresh()).status).toBe(403);
+
+      // Registration has its own budget: a lost answer is sent again until it runs out.
+      const again = await device.registrationProof(registration);
+      expect((await browser.register(again)).status).toBe(200);
+      expect((await browser.register(again)).status).toBe(429);
+
+      // The refused proof was never spent, so it refreshes once the window is over.
+      clock.advance(59);
+      expect((await browser.refresh(over)).status).toBe(200);
+    },
+  );
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "keeps each session's budget to itself (%s)",
+    async (storage) => {
+      const events: DbscEvent[] = [];
+      const { auth } = await createTestAuth(
+        { rateLimit: { max: 3 }, onEvent: (event) => void events.push(event) },
+        limiter(storage),
+      );
+      const address = newAddress();
+      const noisy = await bindFrom(auth, address);
+      const owner = await bindFrom(auth, address);
+
+      // One session sends proofs over its own challenge, signed by the wrong key: each counts.
+      const challenge = challengeFrom(noisy.register.headers.get("secure-session-challenge"));
+      const garbage = await (await Device.create()).refreshProof(challenge);
+      const statuses = [];
+      for (let i = 0; i < 5; i++) statuses.push((await noisy.browser.refresh(garbage)).status);
+      expect(statuses).toEqual([403, 403, 403, 429, 429]);
+      expect(events.filter((event) => event.type === "proof_rejected")).toHaveLength(3);
+
+      owner.browser.cookies.delete(BOUND_COOKIE);
+      const challenged = await owner.browser.refresh();
+      expect(challenged.status).toBe(403);
+      const proof = await owner.device.refreshProof(
+        challengeFrom(challenged.headers.get("secure-session-challenge")),
+      );
+      expect((await owner.browser.refresh(proof)).status).toBe(200);
+    },
+  );
+
   it("leaves register and refresh unlimited when turned off", async () => {
-    const { auth } = await createTestAuth(
+    const { auth, clock } = await createTestAuth(
       { rateLimit: { enabled: false, max: 2 } },
-      { rateLimit: { enabled: true, storage: "memory" } },
+      limiter("memory"),
     );
-    const { browser } = await signUpAndBind(auth);
-    const statuses = [];
-    for (let i = 0; i < 3; i++) statuses.push((await browser.refresh()).status);
-    expect(statuses).toEqual([403, 403, 403]);
+    const { browser, device, register } = await bindFrom(auth);
+    let challenge = challengeFrom(register.headers.get("secure-session-challenge"));
+    for (let i = 0; i < 4; i++) {
+      clock.advance(1);
+      const refreshed = await browser.refresh(await device.refreshProof(challenge));
+      expect(refreshed.status).toBe(200);
+      challenge = challengeFrom(refreshed.headers.get("secure-session-challenge"));
+    }
+    expect(await flood(auth, 120)).toEqual(new Set([200, 401]));
+  });
+
+  it("skips Better Auth's per-address limits on both paths, unless customRules names the path", async () => {
+    const { auth } = await createTestAuth(
+      {},
+      {
+        rateLimit: {
+          enabled: true,
+          storage: "database",
+          window: 60,
+          max: 1,
+          customRules: {
+            "/dbsc/*": { window: 60, max: 1 },
+            "/dbsc/register": { window: 60, max: 1 },
+          },
+        },
+      },
+    );
+    const statuses = async (path: string) => {
+      const sent = [];
+      for (let i = 0; i < 3; i++) {
+        const request = new Request(`${BASE}${path}`, {
+          method: "POST",
+          headers: { "sec-secure-session-id": '"better-auth"' },
+        });
+        sent.push((await auth.handler(request)).status);
+      }
+      return sent;
+    };
+    expect(await statuses("/dbsc/refresh")).toEqual([200, 200, 200]);
+    expect(await statuses("/dbsc/register")).toEqual([400, 429, 429]);
   });
 });
 
