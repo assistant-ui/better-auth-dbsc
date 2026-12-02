@@ -8,6 +8,7 @@ import {
   getSessionFromCtx,
   sessionMiddleware,
 } from "better-auth/api";
+import { parseSetCookieHeader } from "better-auth/cookies";
 import {
   admin,
   anonymous,
@@ -2819,6 +2820,37 @@ describe("freshProof", () => {
     clock.advance(1);
     await refreshLikeChrome(browser, device);
     expect((await call(browser.cookieHeader)).response.state).toBe("answered");
+  });
+
+  it("puts a refusal's cookies on the error auth.api throws, for a server action to send", async () => {
+    // The refusal skips the after hooks where nextCookies() copies Set-Cookie, so the
+    // README's server action sends error.headers through the framework itself.
+    const { auth, clock } = await createTestAuth({ freshProof: { paths: ["/update-user"] } });
+    const { browser, device } = await signUpAndBind(auth);
+    clock.advance(1);
+    const action = async () => {
+      try {
+        const headers = new Headers({ cookie: browser.cookieHeader });
+        await auth.api.updateUser({ headers, body: { name: "x" } });
+        return "ok";
+      } catch (error) {
+        if (!(error instanceof APIError)) throw error;
+        for (const line of new Headers(error.headers).getSetCookie()) {
+          for (const [name, { value, "max-age": maxAge }] of parseSetCookieHeader(line)) {
+            if (maxAge === 0) browser.cookies.delete(name);
+            else browser.cookies.set(name, value);
+          }
+        }
+        return error.body?.code;
+      }
+    };
+
+    expect(await action()).toBe("DBSC_FRESH_PROOF_REQUIRED");
+    expect(browser.cookies.has(BOUND_COOKIE)).toBe(false);
+    expect(browser.cookies.has(FRESH_PROOF_COOKIE)).toBe(true);
+    clock.advance(1);
+    await refreshLikeChrome(browser, device);
+    expect(await action()).toBe("ok");
   });
 
   it("is not reachable over HTTP", async () => {
