@@ -8,6 +8,7 @@ import {
   getSessionFromCtx,
   sessionMiddleware,
 } from "better-auth/api";
+import { parseSetCookieHeader } from "better-auth/cookies";
 import {
   admin,
   anonymous,
@@ -614,6 +615,145 @@ describe("proof audience and scope.origin", () => {
       ["proof_rejected", "AUDIENCE_MISMATCH"],
       ["proof_rejected", "AUDIENCE_MISMATCH"],
     ]);
+  });
+});
+
+// With no `baseURL` or `BETTER_AUTH_URL`, Better Auth fills one in from each HTTP request, so
+// a direct `auth.api` call, such as a sign-in from a server action, sees `baseURL: ""`.
+describe("without baseURL", () => {
+  for (const basePath of [undefined, "/auth"]) {
+    const path = basePath ?? "/api/auth";
+
+    it(`offers DBSC at ${path} to auth.api sign-up and sign-in, as over HTTP`, async () => {
+      const { auth } = await createTestAuth({}, { baseURL: undefined, basePath });
+      const offer = new RegExp(`^\\(ES256 RS256\\);path="${path}/dbsc/register";challenge="`);
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      const signUp = await auth.api.signUpEmail({
+        body: { email, password: "correct-horse-battery", name: "Test User" },
+        returnHeaders: true,
+      });
+      expect(signUp.headers.get("secure-session-registration")).toMatch(offer);
+      const signIn = await auth.api.signInEmail({
+        body: { email, password: "correct-horse-battery" },
+        returnHeaders: true,
+      });
+      expect(signIn.headers.get("secure-session-registration")).toMatch(offer);
+
+      // The browser registers over HTTP with the cookie the server action passed on.
+      const browser = new Browser(auth, `${ORIGIN}${path}`);
+      for (const line of signIn.headers.getSetCookie()) {
+        const pair = line.split(";")[0]!;
+        browser.cookies.set(pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1));
+      }
+      const device = await Device.create();
+      const register = await browser.register(
+        await device.registrationProof(
+          challengeFrom(signIn.headers.get("secure-session-registration")),
+          { aud: `${ORIGIN}${path}/dbsc/register` },
+        ),
+      );
+      expect(register.status).toBe(200);
+      expect(await register.json()).toMatchObject({
+        refresh_url: `${path}/dbsc/refresh`,
+        scope: {
+          origin: ORIGIN,
+          scope_specification: [{ type: "exclude", path: `${path}/dbsc/` }],
+        },
+      });
+      expect(await browser.status()).toBe("bound");
+      expect(
+        (await new Browser(auth, `${ORIGIN}${path}`).signUp()).headers.get(
+          "secure-session-registration",
+        ),
+      ).toMatch(offer);
+    });
+  }
+
+  it("refuses every proof through auth.api, which has no origin to check it against", async () => {
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { onEvent: (event) => void events.push(event) },
+      { baseURL: undefined },
+    );
+    const browser = new Browser(auth);
+    const device = await Device.create();
+    const signUp = await browser.signUp();
+    const challenge = challengeFrom(signUp.headers.get("secure-session-registration"));
+    // An origin can't be guessed, so a proof without `aud` is refused too.
+    for (const claims of [{}, { aud: undefined }]) {
+      const refusal = await auth.api
+        .registerDbscSession({
+          headers: new Headers({
+            cookie: browser.cookieHeader,
+            "secure-session-response": await device.registrationProof(challenge, claims),
+          }),
+        })
+        .catch((error: unknown) => error);
+      expect(refusal).toMatchObject({ body: { code: "DBSC_INVALID_PROOF" } });
+      expect((refusal as Error).cause).toMatchObject({ code: "AUDIENCE_MISMATCH" });
+    }
+    expect(await browser.status()).toBe("unbound");
+
+    // Over HTTP, Better Auth has the origin, so the same challenge registers.
+    const register = await browser.register(await device.registrationProof(challenge));
+    expect(register.status).toBe(200);
+    const proof = await device.refreshProof(
+      challengeFrom(register.headers.get("secure-session-challenge")),
+    );
+    const refresh = await auth.api
+      .refreshDbscSession({
+        headers: new Headers({
+          cookie: browser.cookieHeader,
+          "sec-secure-session-id": '"better-auth"',
+          "secure-session-response": proof,
+        }),
+      })
+      .catch((error: unknown) => error);
+    expect(refresh).toMatchObject({ statusCode: 403 });
+    expect(
+      events.flatMap((event) => ("reason" in event ? [[event.type, event.reason]] : [])),
+    ).toEqual([
+      ["registration_refused", "invalid_proof"],
+      ["registration_refused", "invalid_proof"],
+      ["proof_rejected", "AUDIENCE_MISMATCH"],
+    ]);
+  });
+
+  it("checks proofs through auth.api against scope.origin alone", async () => {
+    const { auth } = await createTestAuth({ scope: { origin: ORIGIN } }, { baseURL: undefined });
+    const browser = new Browser(auth);
+    const device = await Device.create();
+    const signUp = await browser.signUp();
+    const challenge = challengeFrom(signUp.headers.get("secure-session-registration"));
+    const register = (aud: string) =>
+      device.registrationProof(challenge, { aud }).then((proof) =>
+        auth.api.registerDbscSession({
+          headers: new Headers({ cookie: browser.cookieHeader, "secure-session-response": proof }),
+          returnHeaders: true,
+        }),
+      );
+    const refusal = await register("https://evil.example/api/auth/dbsc/register").catch(
+      (error: unknown) => error,
+    );
+    expect(refusal).toMatchObject({ body: { code: "DBSC_INVALID_PROOF" } });
+
+    const bound = await register(`${ORIGIN}/api/auth/dbsc/register`);
+    expect(bound.response).toMatchObject({
+      refresh_url: "/api/auth/dbsc/refresh",
+      scope: { origin: ORIGIN },
+    });
+    const refresh = await auth.api.refreshDbscSession({
+      headers: new Headers({
+        cookie: browser.cookieHeader,
+        "sec-secure-session-id": '"better-auth"',
+        "secure-session-response": await device.refreshProof(
+          challengeFrom(bound.headers.get("secure-session-challenge")),
+        ),
+      }),
+      returnHeaders: true,
+    });
+    expect(refresh.response).toMatchObject({ scope: { origin: ORIGIN } });
+    expect(refresh.headers.getSetCookie().join()).toContain(`${BOUND_COOKIE}=`);
   });
 });
 
@@ -2694,6 +2834,51 @@ describe("enabled", () => {
 });
 
 describe("store", () => {
+  it("binds with dates MySQL's timestamp column accepts", async () => {
+    // Better Auth makes a date a `timestamp(3)` on MySQL, which starts one second after
+    // the epoch. Strict mode refuses anything earlier, and registration fails with it.
+    const { auth, database } = await createTestAuth();
+    await signUpAndBind(auth);
+    const row = database
+      .prepare('select "lastRefreshAt", "lastFreshProofAt", "createdAt" from "dbscSession"')
+      .get() as Record<string, string>;
+    const earliest = Date.parse("1970-01-01T00:00:01Z");
+    expect(Object.entries(row).filter(([, value]) => Date.parse(value) < earliest)).toEqual([]);
+  });
+
+  it.each([
+    ["as bind writes it", null],
+    ["still holding the epoch an earlier version wrote", "1970-01-01T00:00:00.000Z"],
+  ])("spends each proof once on a binding %s", async (_, spentAt) => {
+    const { auth, database, clock } = await createTestAuth({
+      freshProof: { paths: ["/update-user"] },
+    });
+    const { browser, device, register } = await signUpAndBind(auth);
+    if (spentAt) {
+      database
+        .prepare('update "dbscSession" set "lastRefreshAt" = ?, "lastFreshProofAt" = ?')
+        .run(spentAt, spentAt);
+    }
+
+    // A refresh proof is spent once, and an older challenge is refused after a newer one.
+    const older = challengeFrom(register.headers.get("secure-session-challenge"));
+    clock.advance(1);
+    const newer = challengeFrom((await browser.refresh()).headers.get("secure-session-challenge"));
+    const proof = await device.refreshProof(newer);
+    expect((await browser.refresh(proof)).status).toBe(200);
+    expect((await browser.refresh(proof)).status).toBe(403);
+    expect((await browser.refresh(await device.refreshProof(older))).status).toBe(403);
+
+    // A fresh proof is answered once, and a copy of the answered challenge is refused.
+    clock.advance(1);
+    expect((await browser.post("/update-user", { name: "x" })).status).toBe(403);
+    const freshProof = browser.cookies.get(FRESH_PROOF_COOKIE)!;
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    expect((await browser.post("/update-user", { name: "y" })).status).toBe(200);
+    browser.cookies.set(FRESH_PROOF_COOKIE, freshProof);
+    expect((await browser.post("/update-user", { name: "z" })).status).toBe(403);
+  });
+
   it("keeps bindings wherever the store puts them", async () => {
     const store = createMemoryDbscStore();
     const { auth, database } = await createTestAuth({ store });
@@ -2851,6 +3036,37 @@ describe("freshProof", () => {
     clock.advance(1);
     await refreshLikeChrome(browser, device);
     expect((await call(browser.cookieHeader)).response.state).toBe("answered");
+  });
+
+  it("puts a refusal's cookies on the error auth.api throws, for a server action to send", async () => {
+    // The refusal skips the after hooks where nextCookies() copies Set-Cookie, so the
+    // README's server action sends error.headers through the framework itself.
+    const { auth, clock } = await createTestAuth({ freshProof: { paths: ["/update-user"] } });
+    const { browser, device } = await signUpAndBind(auth);
+    clock.advance(1);
+    const action = async () => {
+      try {
+        const headers = new Headers({ cookie: browser.cookieHeader });
+        await auth.api.updateUser({ headers, body: { name: "x" } });
+        return "ok";
+      } catch (error) {
+        if (!(error instanceof APIError)) throw error;
+        for (const line of new Headers(error.headers).getSetCookie()) {
+          for (const [name, { value, "max-age": maxAge }] of parseSetCookieHeader(line)) {
+            if (maxAge === 0) browser.cookies.delete(name);
+            else browser.cookies.set(name, value);
+          }
+        }
+        return error.body?.code;
+      }
+    };
+
+    expect(await action()).toBe("DBSC_FRESH_PROOF_REQUIRED");
+    expect(browser.cookies.has(BOUND_COOKIE)).toBe(false);
+    expect(browser.cookies.has(FRESH_PROOF_COOKIE)).toBe(true);
+    clock.advance(1);
+    await refreshLikeChrome(browser, device);
+    expect(await action()).toBe("ok");
   });
 
   it("is not reachable over HTTP", async () => {

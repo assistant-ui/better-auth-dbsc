@@ -122,7 +122,9 @@ export function createAdapterDbscStore(adapter: DbscStoreAdapter): DbscStore {
     },
 
     async bind(binding) {
-      const epoch = new Date(0);
+      // Nothing spent yet: earlier than any challenge, so `spend` accepts the first one.
+      // Not the epoch, which MySQL's `timestamp` refuses: its range starts a second later.
+      const nothingSpent = new Date("2000-01-01T00:00:00.000Z");
       try {
         await adapter.create({
           model: DBSC_MODEL,
@@ -131,8 +133,8 @@ export function createAdapterDbscStore(adapter: DbscStoreAdapter): DbscStore {
             userId: binding.userId,
             publicKey: JSON.stringify(binding.publicKey),
             thumbprint: binding.thumbprint,
-            lastRefreshAt: epoch,
-            lastFreshProofAt: epoch,
+            lastRefreshAt: nothingSpent,
+            lastFreshProofAt: nothingSpent,
             proofCount: 0,
             createdAt: new Date(),
           },
