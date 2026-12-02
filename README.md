@@ -63,17 +63,19 @@ Every request then goes through one check:
 |---|---|---|
 | Not bound | any | Allowed. This is every browser without DBSC. |
 | Bound | live, and minted for this session | Allowed. |
-| Bound | missing, expired, or for another session | The session cookie is dropped from the request, so every endpoint sees a signed-out user and `getSession` returns `null`. With `Authorization: Bearer`: `401 DBSC_CREDENTIAL_REQUIRED`. |
+| Bound | missing, expired, or for another session | The session cookie is dropped from the request, so every endpoint sees a signed-out user and `getSession` returns `null`. With `bearer()` installed and `Authorization: Bearer`: `401 DBSC_CREDENTIAL_REQUIRED`. |
 
 Dropping the cookie, rather than revoking the session, means someone holding a copied cookie can't sign the owner out. Sign-in and sign-up still work for that request, so a user whose key is gone signs in again and gets a new session.
 
 The check runs on every Better Auth endpoint and on `auth.api.*` calls from your own routes, such as `auth.api.getSession({ headers })`. With `enforcement.enabled: false` it still runs and reports `credential_missing`, but drops and refuses nothing. See [`enforcement.enabled`](#options).
 
+With `bearer()` installed, `auth.api.getSession` throws `401 DBSC_CREDENTIAL_REQUIRED` for a bound session's token sent as `Authorization: Bearer` without its bound cookie, instead of returning `null`. Catch it in your routes and answer 401, as the example's `/me` does.
+
 ### Other ways a session arrives
 
 The check reads every session token in the request, not only the session cookie, because plugins can hand an endpoint a different one:
 
-- **`bearer()`** turns `Authorization: Bearer <token>` into the session cookie in its own hook. That hook may run after this one and rebuilds the cookie header from the original request, so dropping a cookie can't be relied on. The rule is: a request with `Authorization: Bearer` that carries any bound session, through the cookie, the bearer token, a `multiSession()` cookie or `admin_session`, gets `401 DBSC_CREDENTIAL_REQUIRED` unless the bound cookie proves every bound session in it and the session cookie and the bearer token name that one session (or no session). So the bound browser can still send its own session as a bearer token, a bearer token that isn't a session token (an OAuth access token) is left alone, and plain sessions over bearer work as before. A stolen token is refused however it is sent: as a bearer token, next to the copied cookie, or next to the thief's own session cookie.
+- **`bearer()`** turns `Authorization: Bearer <token>` into the session cookie in its own hook. That hook may run after this one and rebuilds the cookie header from the original request, so dropping a cookie can't be relied on. The rule is: a request with `Authorization: Bearer` that carries any bound session, through the cookie, the bearer token, a `multiSession()` cookie or `admin_session`, gets `401 DBSC_CREDENTIAL_REQUIRED` unless the bound cookie proves every bound session in it and the session cookie and the bearer token name that one session (or no session). So the bound browser can still send its own session as a bearer token, a bearer token that isn't a session token (an OAuth access token) is left alone, and plain sessions over bearer work as before. A stolen token is refused however it is sent: as a bearer token, next to the copied cookie, or next to the thief's own session cookie. Without `bearer()`, nothing in Better Auth reads a session from `Authorization`, so the check ignores the header.
 - **`multiSession()`** keeps a `<session cookie>_multi-<token>` cookie per signed-in account. A copied one is dropped like the session cookie, so it can't list, switch to, or revoke the owner's session. In a DBSC browser only one session at a time has a live bound cookie, so switching back to another bound account there means signing in to it again, and sign-out revokes only the sessions the request proves. The others expire as usual. Switching to a plain account doesn't offer DBSC either: sign in to it again to bind it. Every account registers under the same `session_identifier`, so the browser keeps only the latest one, and each request reports every other bound account as `credential_missing` with `via: "multi-session"`. See [Limits](#limits).
 - **`admin()`** keeps the admin's own session token in an `admin_session` cookie while they impersonate someone, and `/admin/stop-impersonating` swaps it back in. A copied one naming a bound session without its live bound cookie is dropped too, so it can't hand the admin's session or profile to whoever holds a copy of the impersonation session. The impersonation session is never offered DBSC, because registering it under the same `session_identifier` would replace the admin's own DBSC session. While the admin impersonates, the browser keeps refreshing the admin's session through `admin_session`, still with the admin's key, so stopping restores it bound. See [Limits](#limits).
 - **A session already read in the request.** Better Auth keeps the first session read in a request on `ctx.context.session` and answers every later read from it, `sessionMiddleware` included. A hook that runs before the check can fill it from a copied cookie. The check treats that session like the others: if the bound cookie doesn't prove it, or the server no longer has it, it's cleared and the endpoint reads the checked request again. Cookies are dropped from the request at once, so hooks that run after the check never see them. See [Hook order](#hook-order).
@@ -162,7 +164,7 @@ dbsc({
   scope: { origin: undefined, includeSite: false, exclude: [], rules: [] },
   enforcement: { enabled: true, exclude: [] },
   freshProof: undefined, // { paths, unbound: "allow", expiresIn: 60 }
-  rateLimit: { enabled: true, window: 60, max: 600 },
+  rateLimit: { enabled: true, window: 60, max: 600 }, // per session
   onEvent: undefined, // (event) => void
   shouldRegister: undefined, // (ctx) => boolean
   now: Date.now, // the clock, for tests
@@ -197,7 +199,7 @@ BetterAuthError: Invalid dbsc() options:
 | `enforcement.enabled` | `true` drops the cookie of a bound session that has no live bound cookie. `false` is for rollouts: sessions are bound and every request is still checked, and `onEvent` gets `credential_missing` exactly as with enforcement, but nothing is dropped or refused and the endpoint gets the request as it arrived. Watch the events, then turn it on. The check costs the same reads either way: the session and its binding for each session token a request carries (see [Limits](#limits)). `freshProof` needs it on: `dbsc()` refuses to start rather than skip its proofs. |
 | `enforcement.exclude` | Paths left alone, such as `["/health/"]`. A trailing `/` matches child paths. A `freshProof` path can't be excluded: `dbsc()` refuses to start rather than skip its proof. |
 | `freshProof` | Paths that need a proof made after the request arrived. See [freshProof](#freshproof-sensitive-actions). |
-| `rateLimit` | Per-address limit on `/dbsc/register` and `/dbsc/refresh`, through Better Auth's own limiter, which is on in production by default. Set it generously, because an office shares one address. |
+| `rateLimit` | Per-session limit on `/dbsc/register` and `/dbsc/refresh`: at most `max` requests to each in `window` seconds. A request counts once its challenge checks out, before its proof's signature is checked, so only a client holding the session's cookie and a challenge issued for it can use up that session's budget. Past it, the request gets `429 DBSC_RATE_LIMITED` with `X-Retry-After`, nothing is spent, and no event is sent. Counts live in Better Auth's rate-limit storage (`rateLimit.storage`, or `customStorage`), and the limit applies while Better Auth's limiter is on, which is in production by default. Better Auth's per-address limit doesn't apply to either path: see [Limits](#limits). |
 | `onEvent` | Receives registrations, refreshes, refusals, and theft signals. See [Events](#events). |
 | `shouldRegister` | Decides per sign-in whether to offer DBSC, for example only for some users. It runs only for a session the request created, not one it refreshed or switched to. Return `false` to skip. |
 | `now` | The clock in milliseconds, for tests. |
@@ -271,7 +273,61 @@ const response = await fetchWithFreshProof("/api/export", { method: "POST" });
 
 It sends the request once more only when the answer is `403` with a JSON body whose `code` is `DBSC_FRESH_PROOF_REQUIRED`, and returns the second answer as it is. Every other answer comes back untouched, body unread. A `Request` is copied before the first send, so its body can go out again. A `ReadableStream` body can't be sent twice, so its refusal comes back as it is.
 
-A server action returns a value, not a response, so neither `dbscClient()` nor `fetchWithFreshProof` sees its refusal. Return the code from the action, with its cookies sent through your framework (the `nextCookies()` plugin in Next.js), and call the action once more on the client when the code comes back.
+A server action returns a value, not a response, so neither `dbscClient()` nor `fetchWithFreshProof` sees its refusal. `nextCookies()` doesn't send the refusal's cookies either: it copies `Set-Cookie` in an after hook, and Better Auth skips after hooks when a before hook refuses the request. So catch the refusal, send its cookies yourself, and return the code:
+
+```ts
+"use server";
+import { cookies, headers } from "next/headers";
+import { APIError } from "better-auth/api";
+import { parseSetCookieHeader } from "better-auth/cookies";
+
+export async function changeName(name: string) {
+  try {
+    await auth.api.updateUser({ headers: await headers(), body: { name } });
+    return { ok: true };
+  } catch (error) {
+    if (!(error instanceof APIError) || error.body?.code !== "DBSC_FRESH_PROOF_REQUIRED") {
+      throw error;
+    }
+    // Removes the bound cookie and sets the fresh-proof challenge, one Set-Cookie line each.
+    const jar = await cookies();
+    for (const line of new Headers(error.headers).getSetCookie()) {
+      for (const [cookie, attributes] of parseSetCookieHeader(line)) {
+        jar.set(cookie, attributes.value, {
+          maxAge: attributes["max-age"],
+          expires: attributes.expires,
+          path: attributes.path,
+          domain: attributes.domain,
+          secure: attributes.secure,
+          httpOnly: attributes.httponly,
+          sameSite: attributes.samesite,
+          partitioned: attributes.partitioned,
+        });
+      }
+    }
+    return { code: "DBSC_FRESH_PROOF_REQUIRED" };
+  }
+}
+```
+
+Then call the action once more on the client when the code comes back. The browser sees the bound cookie gone, refreshes with its key, and sends the second call:
+
+```ts
+let result = await changeName(name);
+if (result.code === "DBSC_FRESH_PROOF_REQUIRED") result = await changeName(name);
+```
+
+When the action does the sensitive work itself, call `requireFreshProof` instead. It returns rather than throws, so `nextCookies()` sends its cookies, and the client retries the same way:
+
+```ts
+const { state } = await auth.api.requireFreshProof({
+  headers: await headers(),
+  body: { action: "export-data" },
+});
+if (state === "challenge") return { code: "DBSC_FRESH_PROOF_REQUIRED" };
+```
+
+`requireFreshProof` doesn't cover a Better Auth endpoint the action calls: a `freshProof` path asks for its own proof, so catch its refusal as above. `sveltekitCookies()` and `tanstackStartCookies()` also copy `Set-Cookie` only in an after hook, so in SvelteKit and TanStack Start send a refusal's cookies through the framework's cookie API the same way.
 
 `requireFreshProof` is server-only and has no HTTP route.
 
@@ -341,11 +397,12 @@ The three HTTP endpoints carry OpenAPI metadata, so Better Auth's `openAPI()` pl
 
 | Code | Status | When |
 |---|---|---|
-| `DBSC_CREDENTIAL_REQUIRED` | 401 | A request with `Authorization: Bearer` carried a bound session without its live bound cookie, or alongside another session. |
+| `DBSC_CREDENTIAL_REQUIRED` | 401 | With `bearer()` installed, a request with `Authorization: Bearer` carried a bound session without its live bound cookie, or alongside another session. |
 | `DBSC_FRESH_PROOF_REQUIRED` | 403 | A `freshProof` path needs a proof the browser hasn't made yet. |
 | `DBSC_BINDING_REQUIRED` | 403 | A `freshProof` path with `unbound: "deny"` got a plain session. |
 | `SESSION_NOT_FRESH` | 403 | Better Auth's own code, for `unbound: "fresh-session"`. |
 | `DBSC_CHALLENGE_REQUIRED` | 403 | A refresh needs a proof over the new challenge. The browser retries. |
+| `DBSC_RATE_LIMITED` | 429 | The session sent more than `rateLimit.max` registrations or refreshes with a valid challenge in `rateLimit.window` seconds. `X-Retry-After` says how many seconds until it can again. |
 | `DBSC_SESSION_ID_REQUIRED` | 400 | A refresh without `Sec-Secure-Session-Id`, so not from the browser. |
 | `DBSC_DISABLED`, `DBSC_PROOF_REQUIRED`, `DBSC_INVALID_CHALLENGE`, `DBSC_INVALID_PROOF`, `DBSC_BOUND_TO_OTHER_KEY` | 400 | A registration was refused. `DBSC_INVALID_PROOF` carries the `DbscError` as its `cause`. |
 | `DBSC_SESSION_REQUIRED` | 401 | A registration without a signed-in session. |
@@ -465,11 +522,13 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 - **`freshProof` sees another plugin's session only when that plugin runs first.** With `apiKey()` listed after `dbsc()`, an API key reaches a path with `unbound: "deny"`. List it first: see [Hook order](#hook-order).
 - **Impersonation sessions aren't bound.** `admin()`'s impersonation session is never offered DBSC, so a copy of it works on another machine as the impersonated user until it ends: an hour by default, set by `impersonationSessionDuration`. The admin's own session stays bound.
 - **One bound account per browser.** With `multiSession()`, only the latest account to register stays bound in a browser. Every request then reports each other bound account as `credential_missing` with `via: "multi-session"`, so don't alert on that `via` alone.
+- **DBSC requests are limited per session, not per address.** Better Auth's limiter counts requests by address before it knows their session, so a flood from an address the browser shares, or in production from any client without a usable `x-forwarded-for`, would refuse the browser's refresh and registration. `/dbsc/register` and `/dbsc/refresh` skip it, unless your `rateLimit.customRules` names them. A request without a valid session cookie reads nothing from the database. One with a live session cookie but no challenge issued for that session isn't counted and costs no more reads than `/get-session` with that cookie, and refresh answers it with a challenge. So a copied session cookie can use up its session's budget, and the owner's refreshes then get `429` until the copy stops. Meanwhile the owner's bound cookie lapses and the browser reads as signed out. Nothing is revoked, and the binding still refuses the copy.
 - **DBSC requests skip Better Auth's origin check.** The browser's registration and refresh requests aren't guaranteed to carry `Origin`. On those two endpoints the CSRF defense is the signed proof over a server challenge, and refresh also requires the `Sec-Secure-Session-Id` header, which a page can't send cross-site without a preflight.
 - **No stateless mode.** Without `database` or `secondaryStorage`, Better Auth keeps sessions only in the cookie cache and in the memory of the process that created them. `dbsc()` looks up each request's session on the server, so every other instance, and the same one after a restart, would sign them out. It refuses to start there instead: set `database`.
 - **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on, and with `enforcement.enabled: false` too, where it only reports. Each `multiSession()` or `admin_session` cookie adds two more, and so does a session that an earlier hook cached from somewhere the request doesn't carry a session token, such as an API key. Without `multiSession()` installed, `_multi-` cookies cost nothing: nothing else in Better Auth reads them, so the check skips them.
 - **Only a session the request created, and set as the session cookie, is offered DBSC.** A session reached through `multiSession()`'s `/multi-session/set-active` or `oneTimeToken()`'s `/one-time-token/verify` stays unbound until the user signs in again in that browser. So does a session an endpoint creates in place of the unbound one it was called with, such as `twoFactor()`'s enable or disable, or `/change-password` with `revokeOtherSessions`. Signing in again still gets an offer, though `multiSession()` then deletes the browser's older session of that user. A session handed out only as a token, such as `deviceAuthorization()`'s `access_token`, is never bound, so `unbound: "deny"` refuses it over `Authorization: Bearer` too.
 - **Sign-ins through `oauthPopup()` aren't bound.** Its callback sets the session cookie in the popup and also posts the session token to the page that opened it. A page in a cross-site iframe sends that token as `Authorization: Bearer` without the popup's cookies, so a bound session would refuse every one of its calls. The server can't tell an embedded page from a top-level one, so no session `oauthPopup()` completes is offered DBSC, and a copy of it works elsewhere, as in a browser without DBSC. An app whose pages are never embedded loses the binding for popup sign-ins too, and no option brings it back, because `shouldRegister` can only skip an offer. A redirect sign-in through `signIn.social` is still offered DBSC with `oauthPopup()` installed.
+- **Sign-ins from a server action aren't bound.** The offer is the `Secure-Session-Registration` response header. A Next.js server action can't send response headers, and `nextCookies()` forwards only `Set-Cookie`, as `sveltekitCookies()` and `tanstackStartCookies()` do, so the browser never sees the offer. Sign in over HTTP to get the binding: with `authClient`, or from a route handler that returns Better Auth's `Response`, such as `auth.api.signInEmail({ body, headers, asResponse: true })`.
 - **`/device/approve` hands out a new session.** With `deviceAuthorization()`, approving a device code gives whatever device polls for it a session for the approving user, and a copied cookie can approve a code the thief started. That session stays unbound, but it is a new one. If you use `unbound: "deny"`, put `/device/approve` in `freshProof` too, so a copied cookie can't approve a device for itself.
 - **A stale copy of the session cookie can cost a refresh round trip, and send a false `proof_rejected` after sign-out.** After an app changes `crossSubDomainCookies` or the cookie path, a browser can keep the old cookie and send it first. Registration binds the copy its challenge was issued for, and refresh renews the copy whose bound key signed the proof, so the session bound since keeps working. Register and refresh answers carry a challenge for that session, so a browser that signs the last challenge it got refreshes in one request. Without one, it gets the first copy's challenge, then a second 403 with its own session's, then the cookie. Chrome's handling of a second 403 in a row hasn't been tested. Once the user signs out, the browser's key still answers refreshes, now for the stale copy alone, and every proof it signs reports `proof_rejected`. A stale copy naming a plain session isn't dropped, so endpoints act as that session, as Better Auth does without `dbsc()`. Expire the old cookie under its old Path or Domain when you make that change.
 - **A bulk delete past 100 sessions skips `delete` and `released` for the rest.** Better Auth runs session delete hooks only for the first `advanced.database.defaultFindManyLimit` rows. The default table's cascade still removes those bindings where the database enforces foreign keys. A custom store has to prune them. See [Store](#store).
