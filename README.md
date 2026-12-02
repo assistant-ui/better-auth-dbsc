@@ -222,6 +222,8 @@ A navigation (`Sec-Fetch-Mode: navigate`), such as a link to `/oauth2/authorize`
 
 An endpoint that another endpoint runs inside the same request is checked once. The OAuth provider's consent and continue endpoints re-enter `/oauth2/authorize` through the hook pipeline, so listing both `/oauth2/consent` and `/oauth2/authorize` asks for one proof, not two.
 
+Run one sensitive action at a time. The browser keeps one fresh-proof challenge, in one cookie, so when two different `freshProof` actions are sent together, the challenge set last replaces the other. One refresh answers only the challenge the browser kept: after the retries, one action has run and the other comes back `403 DBSC_FRESH_PROOF_REQUIRED` with nothing changed. Sent again through `dbscClient()` or `fetchWithFreshProof`, it passes. The same action sent twice at once runs once, and the second copy is refused.
+
 `unbound` decides what sessions that aren't bound get on those paths:
 - `"allow"` passes them.
 - `"fresh-session"` passes them only while they're younger than Better Auth's `session.freshAge`, else `403 SESSION_NOT_FRESH`.
@@ -425,6 +427,7 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 ## Limits
 
 - **Not tested against real Chrome.** The wire format follows the W3C Editor's Draft (November 2026). Because Chrome builds have differed, the proof parser also accepts the key in the payload (`jwk` or `key`) and a string `iat`. Try it on Chrome 146+ on Windows before relying on it.
+- **One sensitive action at a time.** Of two different `freshProof` actions sent together, one is still refused after the client's retry, with nothing changed, and passes when sent again (see [freshProof](#freshproof-sensitive-actions)). The browser keeps one challenge cookie, and `spend` refuses a challenge older than the newest one spent, so even two kept challenges would both pass only if their retries arrived in the order they were issued. Answering both needs spend state per action, a change to `DbscStore` and the `dbscSession` table.
 - **Paths outside `freshProof` stay exposed for up to `boundCookieMaxAge`.** Someone who copies both cookies can use them until the bound cookie expires.
 - **Impersonation sessions aren't bound.** `admin()`'s impersonation session is never offered DBSC, so a copy of it works on another machine as the impersonated user until it ends: an hour by default, set by `impersonationSessionDuration`. The admin's own session stays bound.
 - **One bound account per browser.** With `multiSession()`, only the latest account to register stays bound in a browser. Every request then reports each other bound account as `credential_missing` with `via: "multi-session"`, so don't alert on that `via` alone.
