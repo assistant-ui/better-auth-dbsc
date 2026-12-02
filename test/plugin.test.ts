@@ -22,7 +22,7 @@ import {
   openAPI,
   twoFactor,
 } from "better-auth/plugins";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
 import { dbscClient } from "../src/client.ts";
 import {
@@ -2182,7 +2182,7 @@ describe("enforcement off", () => {
       const events: DbscEvent[] = [];
       const { auth, database } = await createTestAuth(
         { enforcement: { enabled }, onEvent: (event) => void events.push(event) },
-        { plugins: [readsSessionPlugin, admin(), echo] },
+        { plugins: [readsSessionPlugin, admin(), multiSession(), echo] },
         { dbscLast: true },
       );
       const missingFor = async (browser: Browser, via: DbscCarrier) => {
@@ -2328,6 +2328,85 @@ describe("enforcement off", () => {
     expect(enforced.echoed.disableCookieCache).toBe(true);
     expect(enforced.echoed.cookie).not.toContain("session_data");
     expect(enforced.echoed.session).toBeNull();
+  });
+});
+
+describe("database reads", () => {
+  /**
+   * A signed-in browser's `/get-session`, alone and with a `_multi-` cookie for each of five
+   * other live sessions, named the way `multiSession()` names them. The first names a bound
+   * session. The last goes twice with an unsigned first copy, so only the repeated-name check
+   * reads it. Better Auth's SQLite dialect prepares one statement per query, so counting
+   * `prepare` calls counts the reads.
+   */
+  const getSessionWithMultiCookies = async (plugins: BetterAuthPlugin[]) => {
+    const events: DbscEvent[] = [];
+    const { auth, database } = await createTestAuth(
+      { onEvent: (event) => void events.push(event) },
+      { plugins },
+    );
+    const { browser: owner } = await signUpAndBind(auth);
+    const others = [owner];
+    for (let i = 0; i < 4; i++) {
+      const other = new Browser(auth);
+      await other.signUp();
+      others.push(other);
+    }
+    const browser = new Browser(auth);
+    await browser.signUp();
+    const session = `${SESSION_COOKIE}=${browser.cookies.get(SESSION_COOKIE)!}`;
+    const multi = others.map((other, i) => {
+      const name = `${SESSION_COOKIE}_multi-${tokenOf(other).split(".")[0]!.toLowerCase()}`;
+      const value = other.cookies.get(SESSION_COOKIE)!;
+      return i === others.length - 1 ? `${name}=unsigned; ${name}=${value}` : `${name}=${value}`;
+    });
+    const ownerSession = (await owner.getSession())!;
+    const userId = (await browser.getSession())!.user.id;
+
+    const statements = vi.spyOn(database, "prepare");
+    const getSession = async (cookie: string) => {
+      statements.mockClear();
+      events.length = 0;
+      const response = await new Browser(auth).fetch("/get-session", { headers: { cookie } });
+      const body = (await response.json()) as { user: { id: string } } | null;
+      return {
+        userId: body?.user.id,
+        statements: statements.mock.calls.length,
+        events: [...events],
+      };
+    };
+    return {
+      alone: await getSession(session),
+      withMulti: await getSession([session, ...multi].join("; ")),
+      userId,
+      owner: ownerSession,
+      sessions: others.length,
+    };
+  };
+
+  it("reads no _multi- cookie without multiSession(), since nothing else reads one", async () => {
+    const { alone, withMulti, userId } = await getSessionWithMultiCookies([]);
+    expect(alone).toMatchObject({ userId, events: [] });
+    expect(alone.statements).toBeGreaterThan(0);
+    expect(withMulti).toEqual(alone);
+  });
+
+  it("reads and checks every _multi- cookie with multiSession()", async () => {
+    const { alone, withMulti, userId, owner, sessions } = await getSessionWithMultiCookies([
+      multiSession(),
+    ]);
+    expect(alone).toMatchObject({ userId, events: [] });
+    expect(withMulti.userId).toBe(userId);
+    // At least the session and its binding for each.
+    expect(withMulti.statements - alone.statements).toBeGreaterThanOrEqual(2 * sessions);
+    expect(withMulti.events).toEqual([
+      {
+        type: "credential_missing",
+        sessionId: owner.session.id,
+        userId: owner.user.id,
+        via: "multi-session",
+      },
+    ]);
   });
 });
 

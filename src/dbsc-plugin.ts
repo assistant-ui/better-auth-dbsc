@@ -634,8 +634,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     if (cookieToken) carried.push({ via: "cookie", token: cookieToken, cookie: sessionCookie });
     if (bearerToken) carried.push({ via: "bearer", token: bearerToken });
     for (const name of cookieNames(ctx.headers)) {
-      // `multiSession()` reads every signed cookie whose name contains `_multi-`.
-      if (!name.includes("_multi-")) continue;
+      if (!isMultiSessionCookie(ctx, name)) continue;
       const token = await ctx.getSignedCookie(name, ctx.context.secret);
       if (typeof token === "string" && token)
         carried.push({ via: "multi-session", token, cookie: name });
@@ -1614,6 +1613,15 @@ async function readAdminSession(
 }
 
 /**
+ * Whether the cookie `name` carries a session: `multiSession()` reads every signed cookie
+ * whose name contains `_multi-`, and nothing else in Better Auth reads one. Without it, such
+ * a cookie reaches no endpoint, so checking it would only cost reads.
+ */
+function isMultiSessionCookie(ctx: HookContext, name: string): boolean {
+  return name.includes("_multi-") && ctx.context.hasPlugin("multi-session");
+}
+
+/**
  * The session token in `Authorization: Bearer`, read the way the `bearer()` plugin reads
  * it, which turns it into the session cookie in its own hook. Not verified: here it can
  * only cause a refusal, so a bad signature counts the same as a good one.
@@ -1678,7 +1686,7 @@ async function readRepeatedCarriers(
     let via: DbscCarrier;
     if (name === sessionCookie) via = "cookie";
     else if (name === adminCookie) via = "admin-session";
-    else if (name.includes("_multi-")) via = "multi-session";
+    else if (isMultiSessionCookie(ctx, name)) via = "multi-session";
     else continue;
     const signed = await readSignedValue(value, ctx.context.secret);
     // `admin_session` holds `<token>:<dont remember>`.
