@@ -9,6 +9,7 @@ import {
   type DbscScopeRule,
   type DbscSessionConfig,
 } from "./core/config.ts";
+import { DbscError } from "./core/errors.ts";
 import {
   formatChallengeHeader,
   formatRegistrationHeader,
@@ -185,9 +186,9 @@ export interface DbscOptions {
    * cookie (and any `multiSession()` or `admin_session` cookie naming it) is dropped from
    * the request, as if absent. Every endpoint then behaves as signed out, `getSession`
    * answers `null`, and the session itself is untouched, so a copied cookie can never sign
-   * the owner out. A request with `Authorization: Bearer` that carries a bound session is
-   * refused with 401 unless the bound cookie proves it and the bearer token names that same
-   * session.
+   * the owner out. With `bearer()` installed, a request with `Authorization: Bearer` that
+   * carries a bound session is refused with 401 unless the bound cookie proves it and the
+   * bearer token names that same session.
    */
   enforcement?: {
     /**
@@ -997,8 +998,18 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     return [first, ...rest] as const;
   }
 
+  /**
+   * The origin the DBSC session covers. With neither `scope.origin` nor a `baseURL`, there is
+   * none to check a proof against or to answer with. Register and refresh first read it in
+   * their proof check, so they refuse the proof before writing or answering anything.
+   */
   function appOrigin(ctx: HookContext): string {
-    return config.scope.origin ?? new URL(ctx.context.baseURL).origin;
+    const origin = config.scope.origin ?? endpointOrigin(ctx);
+    if (origin) return origin;
+    throw new DbscError(
+      "AUDIENCE_MISMATCH",
+      "The DBSC proof's `aud` can't be checked: this `auth.api` call has no `baseURL`. Set Better Auth's `baseURL`, or dbsc()'s `scope.origin`.",
+    );
   }
 
   /**
@@ -1007,8 +1018,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * `scope.origin` is the site, and when `baseURL` is an address the browser never calls.
    */
   function audienceOrigins(ctx: HookContext): string[] {
-    const endpoint = new URL(ctx.context.baseURL).origin;
     const scope = appOrigin(ctx);
+    const endpoint = endpointOrigin(ctx) ?? scope;
     return scope === endpoint ? [endpoint] : [endpoint, scope];
   }
 
@@ -1695,9 +1706,11 @@ function isMultiSessionCookie(ctx: HookContext, name: string): boolean {
 /**
  * The session token in `Authorization: Bearer`, read the way the `bearer()` plugin reads
  * it, which turns it into the session cookie in its own hook. Not verified: here it can
- * only cause a refusal, so a bad signature counts the same as a good one.
+ * only cause a refusal, so a bad signature counts the same as a good one. Without
+ * `bearer()`, nothing in Better Auth reads a session from the header, so it carries none.
  */
 function readBearerToken(ctx: HookContext): string | null {
+  if (!ctx.context.hasPlugin("bearer")) return null;
   const value = ctx.request?.headers.get("authorization") || ctx.headers?.get("authorization");
   if (!value || value.slice(0, 7).toLowerCase() !== "bearer ") return null;
   const token = value.slice(7).trim();
@@ -1847,8 +1860,21 @@ async function readSignedValue(raw: string, secret: string): Promise<string | nu
   }
 }
 
+/**
+ * The origin of Better Auth's `baseURL`, or `null` without one. With neither `baseURL` nor
+ * `BETTER_AUTH_URL` set, Better Auth fills it in from each HTTP request only, so a direct
+ * `auth.api` call, such as a sign-in from a server action, sees `""`.
+ */
+function endpointOrigin(ctx: HookContext): string | null {
+  return ctx.context.baseURL ? new URL(ctx.context.baseURL).origin : null;
+}
+
 function basePath(ctx: HookContext): string {
-  return new URL(ctx.context.baseURL).pathname.replace(/\/+$/, "");
+  // Without a `baseURL`, the router serves `basePath`, with the leading `/` Better Auth adds.
+  const path = ctx.context.baseURL
+    ? new URL(ctx.context.baseURL).pathname
+    : ctx.context.options.basePath || "/api/auth";
+  return `${path.startsWith("/") ? "" : "/"}${path}`.replace(/\/+$/, "");
 }
 
 function isExcluded(path: string | undefined, exclude: string[]): boolean {
