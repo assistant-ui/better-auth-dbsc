@@ -373,6 +373,8 @@ With `onEvent` set, `find` can run inside a Better Auth transaction. The session
 
 If sessions live only in `secondaryStorage`, the default store refuses to start, because its rows reference `session.id`. Set `session.storeSessionInDatabase: true` or pass a `store`.
 
+Without `database`, the default store refuses to start too. Better Auth then keeps its tables in the memory of each process, so a session bound on one instance would count as unbound on the others, which would accept a copy of its session cookie. Set `database`, or pass a `store` that every instance shares.
+
 With a custom `store`, `dbsc()` declares no `dbscSession` table, so migrations don't create one and nothing references `session`. A table an earlier migration created stays, because Better Auth's migrate never drops one. A store that keeps using that table, such as one built on `createAdapterDbscStore`, has to declare it, because Better Auth's adapter only reads models a plugin declares. Without that, every request that carries a session fails with `Model "dbscSession" not found in schema`:
 
 ```ts

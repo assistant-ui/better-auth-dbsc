@@ -2839,7 +2839,80 @@ describe("store", () => {
     expect(inBoth.register.status).toBe(200);
     expect(await inBoth.browser.status()).toBe("bound");
   });
+
+  // Without `database`, Better Auth gives each process its own memory adapter, and the default
+  // store keeps bindings through it. A session bound on one instance would count as unbound on
+  // every other, and on the same one after a restart, so a copy of its session cookie would work
+  // there without the bound cookie.
+  it("refuses to start the default store without a database, even with shared secondary storage", async () => {
+    const shared = memorySecondaryStorage();
+    await expect(
+      sharingSessions(shared, dbsc()).$context,
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: dbsc() keeps bindings in a \`dbscSession\` table through Better Auth's adapter, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A session bound on one instance would count as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or pass a \`store\` that every instance shares.]`,
+    );
+    // Ahead of the `storeSessionInDatabase` refusal, whose advice doesn't help without a database.
+    await expect(sharingSessions(shared, dbsc(), { session: {} }).$context).rejects.toThrow(
+      /no `database`, so Better Auth keeps that table/,
+    );
+    // Without `secondaryStorage` too, it's stateless, and gets that refusal instead.
+    await expect(sharingSessions(undefined, dbsc()).$context).rejects.toThrow(
+      /no `database` or `secondaryStorage`/,
+    );
+  });
+
+  it("starts without a database on a store every instance shares, or on a memory adapter passed as the database", async () => {
+    const shared = memorySecondaryStorage();
+    const store = createMemoryDbscStore();
+    const first = sharingSessions(shared, dbsc({ store }));
+    const second = sharingSessions(shared, dbsc({ store }));
+    // `signUpAndBind` and `Browser` are typed for the options `createTestAuth` passes.
+    const { browser, register } = await signUpAndBind(first as never);
+    expect(register.status).toBe(200);
+    // The second instance finds the binding the first made, so it wants the bound cookie too.
+    const copy = new Browser(second as never);
+    for (const [name, value] of browser.cookies) copy.cookies.set(name, value);
+    expect(await copy.getSession()).not.toBeNull();
+    copy.cookies.delete(BOUND_COOKIE);
+    expect(await copy.getSession()).toBeNull();
+
+    // Passed on purpose, it is the database, as with any other adapter.
+    const onMemory = sharingSessions(shared, dbsc(), {
+      database: memoryAdapter({
+        user: [],
+        session: [],
+        account: [],
+        verification: [],
+        dbscSession: [],
+      }),
+    });
+    const bound = await signUpAndBind(onMemory as never);
+    expect(bound.register.status).toBe(200);
+    expect(await bound.browser.status()).toBe("bound");
+  });
 });
+
+/**
+ * Better Auth with sessions in `secondaryStorage` and the database, and no `database` unless
+ * `extra` sets one. Instances given the same storage share sessions, as behind a load balancer.
+ */
+function sharingSessions(
+  secondaryStorage: BetterAuthOptions["secondaryStorage"],
+  plugin: BetterAuthPlugin,
+  extra: Partial<BetterAuthOptions> = {},
+) {
+  return betterAuth({
+    baseURL: ORIGIN,
+    secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+    secondaryStorage,
+    session: { storeSessionInDatabase: true },
+    emailAndPassword: { enabled: true },
+    advanced: { disableOriginCheck: false },
+    logger: { disabled: true },
+    plugins: [plugin],
+    ...extra,
+  });
+}
 
 /** Better Auth's `secondaryStorage`, in process memory. */
 function memorySecondaryStorage() {
