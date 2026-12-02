@@ -1,6 +1,7 @@
 import type { BetterAuthPlugin, InferOptionSchema, Session } from "better-auth";
 import { BASE_ERROR_CODES, BetterAuthError } from "better-auth";
 import { APIError, createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
+import { parseSetCookieHeader } from "better-auth/cookies";
 import { mergeSchema } from "better-auth/db";
 import {
   DBSC_TERMINATE,
@@ -181,7 +182,12 @@ export interface DbscOptions {
    */
   enforcement?: {
     /**
-     * `false` binds sessions but never drops or refuses anything. For rollouts.
+     * `false` is for rollouts: sessions are bound and every request is still checked, and
+     * `onEvent` gets `credential_missing` exactly as with enforcement, but nothing is dropped
+     * or refused and the endpoint gets the request as it arrived. Watch the events, then turn
+     * it on. The check costs the same reads as enforcement: the session and its binding for
+     * each session token a request carries, on every request while the top-level `enabled`
+     * is on. `freshProof` needs it on: `dbsc()` refuses to start rather than skip its proofs.
      * @default true
      */
     enabled?: boolean;
@@ -370,6 +376,12 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
       );
     }
   }
+  // With enforcement off the gate refuses nothing, fresh proofs included.
+  if (!(options.enforcement?.enabled ?? true) && freshProofEntries.length > 0) {
+    issues.push(
+      "`freshProof.paths` is set while `enforcement.enabled` is `false`, which would skip every fresh proof. Turn `enforcement.enabled` on, or remove `freshProof`.",
+    );
+  }
   const freshProofExpiresIn = options.freshProof?.expiresIn ?? 60;
   positiveInteger(freshProofExpiresIn, "freshProof.expiresIn");
   const rateLimit = {
@@ -550,6 +562,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    */
   const answeredRequests = new WeakSet<Request>();
 
+  /**
+   * Requests already reported with enforcement off. Nothing is dropped there, so an endpoint
+   * dispatched inside the same request would report its cookies again.
+   */
+  const observedRequests = new WeakSet<Request>();
+
   const storeFor = (context: AuthContext): DbscStore =>
     config.store?.(context) ??
     createAdapterDbscStore(context.adapter as unknown as DbscStoreAdapter);
@@ -588,12 +606,58 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   }
 
   /**
-   * Checks every session token the request carries, not only the one the endpoint will
+   * Reads every session token the request carries, not only the one the endpoint will
    * read: the session cookie, `Authorization: Bearer` (the `bearer()` plugin turns it into
    * the session cookie in its own before hook, which may run after this one and rebuilds
    * the cookie header from the original request), `multiSession()`'s per-session cookies,
-   * and `admin()`'s `admin_session` cookie while impersonating. A bound session that the
-   * bound cookie does not prove must not reach any endpoint by any of them.
+   * and `admin()`'s `admin_session` cookie while impersonating. Reports each bound session
+   * the bound cookie does not prove as `credential_missing`, once per session.
+   *
+   * Reads and reports only: the request, its cookies, and `ctx.context.session` are left as
+   * they are. With enforcement off, this is all the hook runs.
+   */
+  async function inspect(ctx: HookContext) {
+    const sessionCookie = ctx.context.authCookies.sessionToken.name;
+    const cookieToken = await readSessionToken(ctx);
+    const bearerToken = readBearerToken(ctx);
+    const carried: { via: DbscCarrier; token: string; cookie?: string }[] = [];
+    if (cookieToken) carried.push({ via: "cookie", token: cookieToken, cookie: sessionCookie });
+    if (bearerToken) carried.push({ via: "bearer", token: bearerToken });
+    for (const name of cookieNames(ctx.headers)) {
+      // `multiSession()` reads every signed cookie whose name contains `_multi-`.
+      if (!name.includes("_multi-")) continue;
+      const token = await ctx.getSignedCookie(name, ctx.context.secret);
+      if (typeof token === "string" && token)
+        carried.push({ via: "multi-session", token, cookie: name });
+    }
+    const adminSession = await readAdminSession(ctx);
+    if (adminSession) carried.push({ via: "admin-session", ...adminSession });
+
+    // The reads above take the first copy of each name. `bearer()` keeps the last.
+    carried.push(...(await readRepeatedCarriers(ctx)));
+    const states = new Map<string, Promise<SessionState>>();
+    const stateOf = (token: string | null) => {
+      if (!token) return Promise.resolve<SessionState>({ kind: "none" });
+      let state = states.get(token);
+      if (!state) states.set(token, (state = stateFor(ctx, token)));
+      return state;
+    };
+    const resolved = await Promise.all(
+      carried.map(async (carrier) => ({ ...carrier, state: await stateOf(carrier.token) })),
+    );
+    const unproven = resolved.filter(({ state }) => state.kind === "unproven");
+    const reported = new Set<string>();
+    for (const { via, token, state } of unproven) {
+      if (reported.has(token) || state.kind !== "unproven") continue;
+      reported.add(token);
+      await emit(ctx, { type: "credential_missing", ...ids(state.session), via });
+    }
+    return { cookieToken, bearerToken, resolved, unproven, stateOf };
+  }
+
+  /**
+   * Acts on what `inspect` found: a bound session that the bound cookie does not prove must
+   * not reach any endpoint by any carrier.
    *
    * - With a bearer token, dropping cookies cannot work, because `bearer()` may write the
    *   cookie header after this hook. So a request that carries a bound session is refused
@@ -612,43 +676,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * Returns the cookies to drop and the sessions an endpoint may act as.
    */
   async function gate(ctx: HookContext): Promise<{
-    drop: Set<string>;
+    drop: Map<string, Set<string>>;
     disableCookieCache: boolean;
     sessions: Exclude<SessionState, { kind: "none" | "unproven" }>[];
   }> {
     const sessionCookie = ctx.context.authCookies.sessionToken.name;
-    const cookieToken = await readSessionToken(ctx);
-    const bearerToken = readBearerToken(ctx);
-    const carried: { via: DbscCarrier; token: string; cookie?: string }[] = [];
-    if (cookieToken) carried.push({ via: "cookie", token: cookieToken, cookie: sessionCookie });
-    if (bearerToken) carried.push({ via: "bearer", token: bearerToken });
-    for (const name of cookieNames(ctx.headers)) {
-      // `multiSession()` reads every signed cookie whose name contains `_multi-`.
-      if (!name.includes("_multi-")) continue;
-      const token = await ctx.getSignedCookie(name, ctx.context.secret);
-      if (typeof token === "string" && token)
-        carried.push({ via: "multi-session", token, cookie: name });
-    }
-    const adminSession = await readAdminSession(ctx);
-    if (adminSession) carried.push({ via: "admin-session", ...adminSession });
-
-    const states = new Map<string, Promise<SessionState>>();
-    const stateOf = (token: string | null) => {
-      if (!token) return Promise.resolve<SessionState>({ kind: "none" });
-      let state = states.get(token);
-      if (!state) states.set(token, (state = stateFor(ctx, token)));
-      return state;
-    };
-    const resolved = await Promise.all(
-      carried.map(async (carrier) => ({ ...carrier, state: await stateOf(carrier.token) })),
-    );
-    const unproven = resolved.filter(({ state }) => state.kind === "unproven");
-    const reported = new Set<string>();
-    for (const { via, token, state } of unproven) {
-      if (reported.has(token) || state.kind !== "unproven") continue;
-      reported.add(token);
-      await emit(ctx, { type: "credential_missing", ...ids(state.session), via });
-    }
+    const { cookieToken, bearerToken, resolved, unproven, stateOf } = await inspect(ctx);
     const cookieState = await stateOf(cookieToken);
     const bearerState = await stateOf(bearerToken);
 
@@ -665,8 +698,21 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       }
     }
 
-    const drop = new Set(unproven.flatMap(({ cookie }) => (cookie ? [cookie] : [])));
-    const sessions = [cookieState, bearerState].filter(
+    // Only the copies naming an unproven session go, so the endpoint reads the first copy left.
+    const drop = new Map<string, Set<string>>();
+    for (const { cookie, token } of unproven) {
+      if (cookie) drop.set(cookie, (drop.get(cookie) ?? new Set<string>()).add(token));
+    }
+    const endpointToken =
+      drop.has(sessionCookie) && ctx.headers
+        ? await readFirstSignedCookie(
+            withoutCopies(ctx.headers, drop),
+            sessionCookie,
+            ctx.context.secret,
+          )
+        : cookieToken;
+    const endpointState = await stateOf(endpointToken);
+    const sessions = [endpointState, bearerState].filter(
       (state): state is Exclude<SessionState, { kind: "none" | "unproven" }> =>
         state.kind === "plain" || state.kind === "bound",
     );
@@ -674,7 +720,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     // rebuilds the Cookie header from the original request.
     const disableCookieCache =
       ctx.context.options.session?.cookieCache?.enabled === true &&
-      ((cookieToken !== null && cookieState.kind === "none") ||
+      ((endpointToken !== null && endpointState.kind === "none") ||
         (bearerToken !== null && bearerState.kind === "none"));
 
     // A token-less cached session can't be checked, so it fails. A server-side miss on the
@@ -685,7 +731,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       if (
         !state ||
         state.kind === "unproven" ||
-        (state.kind === "none" && cached === cookieToken)
+        (state.kind === "none" && cached === endpointToken)
       ) {
         ctx.context.session = null;
       }
@@ -693,15 +739,16 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
 
     // The endpoint gets the query flag. Hooks after this one read the cookies, so the cookie
     // cache goes from the request too.
-    const stale = new Set(drop);
+    const stale = new Set<string>();
     if (disableCookieCache) {
       const cacheCookie = ctx.context.authCookies.sessionData.name;
       for (const name of cookieNames(ctx.headers)) {
         if (name === cacheCookie || name.startsWith(`${cacheCookie}.`)) stale.add(name);
       }
     }
-    if (stale.size > 0 && ctx.headers instanceof Headers) {
-      ctx.headers.set("cookie", withoutCookies(ctx.headers, stale).get("cookie") ?? "");
+    if ((drop.size > 0 || stale.size > 0) && ctx.headers instanceof Headers) {
+      const kept = withoutCookies(withoutCopies(ctx.headers, drop), stale);
+      ctx.headers.set("cookie", kept.get("cookie") ?? "");
     }
     return {
       drop,
@@ -894,8 +941,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     return config.scope.origin ?? new URL(ctx.context.baseURL).origin;
   }
 
-  const enforced = (path: string | undefined) =>
-    config.enforcement.enabled &&
+  /** Paths the gate covers, whether enforcement is on or only observing. */
+  const gated = (path: string | undefined) =>
     path !== DBSC_REGISTER_PATH &&
     path !== DBSC_REFRESH_PATH &&
     !isExcluded(path, config.enforcement.exclude);
@@ -941,11 +988,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
                   // Better Auth caches the session the request acts as when it reads it. No
                   // database read here: some endpoints delete inside a transaction.
                   if (endpoint?.context.session?.session.token === session.token) {
-                    const bound = endpoint.context.createAuthCookie(DBSC_COOKIE_KEYS.bound);
+                    // The first copy, as the gate's `getCookie` reads it.
+                    const { name } = endpoint.context.createAuthCookie(DBSC_COOKIE_KEYS.bound);
+                    const bound = cookiePairs(endpoint.headers).find((pair) => pair.name === name);
                     const proven = await readBoundToken({
                       secret: endpoint.context.secret,
                       sessionToken: session.token,
-                      token: cookieValue(endpoint.headers, bound.name),
+                      token: bound && decodeCookieValue(bound.value),
                       nowMs: config.now(),
                     });
                     if (!proven) {
@@ -1282,9 +1331,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     hooks: {
       before: [
         {
-          matcher: (ctx) => enforced(ctx.path),
+          matcher: (ctx) => gated(ctx.path),
           handler: createAuthMiddleware(async (ctx) => {
             if (!(await config.enabled())) return;
+            // Rollout: report what enforcement would, and hand the endpoint the request as
+            // it arrived. `freshProof` can't be set here: options refuse it.
+            if (!config.enforcement.enabled) {
+              if (ctx.request && observedRequests.has(ctx.request)) return;
+              if (ctx.request) observedRequests.add(ctx.request);
+              await inspect(ctx);
+              return;
+            }
             const { drop, sessions, disableCookieCache } = await gate(ctx);
             // As if those cookies were absent: the endpoint answers as signed out, and
             // nothing it does can touch the owner's session.
@@ -1292,7 +1349,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               drop.size > 0 || disableCookieCache
                 ? {
                     context: {
-                      ...(drop.size > 0 && { headers: withoutCookies(ctx.headers, drop) }),
+                      ...(drop.size > 0 && { headers: withoutCopies(ctx.headers, drop) }),
                       ...(disableCookieCache && {
                         query: { ...ctx.query, disableCookieCache: true },
                       }),
@@ -1343,6 +1400,9 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             // `newSession` is also set when the request refreshes its own session or sets one
             // it did not create. Only a session created in this request is offered DBSC.
             if (!createdSessions.get(ctx.context)?.has(issued.session.token)) return;
+            // DBSC binds a cookie, so a session handed out as a token is not offered.
+            // `deviceAuthorization()`'s poll creates one that a copied cookie approved.
+            if (!setsSessionCookie(ctx, issued.session.token)) return;
             // A session that replaces one the request couldn't prove bound stays unbound.
             if (replacedUnproven.get(ctx.context)?.has(issued.session.userId)) return;
             if (!(await config.enabled())) return;
@@ -1404,11 +1464,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
      * ```
      *
      * It drops what the hook would drop and throws the hook's `401` for a bearer request,
-     * and does nothing where the hook does nothing (`enabled`, `enforcement`). The hook
-     * still runs afterwards, finds the request already checked, and adds `freshProof`.
+     * and does nothing where the hook does nothing (`enabled`, `enforcement.exclude`). The hook
+     * still runs afterwards, finds the request already checked, and adds `freshProof`. With
+     * `enforcement.enabled: false` it does nothing, and the hook reports what it finds, once.
      */
     async enforce(ctx: HookContext): Promise<void> {
-      if (!enforced(ctx.path) || !(await config.enabled())) return;
+      if (!config.enforcement.enabled || !gated(ctx.path) || !(await config.enabled())) return;
       await gate(ctx);
     },
   } satisfies BetterAuthPlugin & { enforce(ctx: HookContext): Promise<void> };
@@ -1424,6 +1485,17 @@ async function readSessionToken(ctx: HookContext): Promise<string | null> {
     ctx.context.secret,
   );
   return typeof token === "string" && token ? token : null;
+}
+
+/** Whether the response sets the session cookie to `token`, read the way `bearer()` reads it. */
+function setsSessionCookie(ctx: HookContext, token: string): boolean {
+  const setCookie = ctx.context.responseHeaders?.get("set-cookie");
+  if (!setCookie) return false;
+  const cookie = parseSetCookieHeader(setCookie).get(ctx.context.authCookies.sessionToken.name);
+  if (!cookie || cookie["max-age"] === 0) return false;
+  // A signed value is `<token>.<signature>`, and a base64 signature has no `.`.
+  const dot = cookie.value.lastIndexOf(".");
+  return dot > 0 && cookie.value.slice(0, dot) === token;
 }
 
 /**
@@ -1463,15 +1535,6 @@ function tryDecode(value: string): string {
   }
 }
 
-/** The value of the cookie `name` in `headers`, read without a request context. */
-function cookieValue(headers: Headers | undefined, name: string): string | null {
-  for (const pair of (headers?.get("cookie") ?? "").split(";")) {
-    const eq = pair.indexOf("=");
-    if (eq > 0 && pair.slice(0, eq).trim() === name) return pair.slice(eq + 1).trim();
-  }
-  return null;
-}
-
 /** The names in the `Cookie` header. */
 function cookieNames(headers: Headers | undefined): string[] {
   return (headers?.get("cookie") ?? "")
@@ -1489,6 +1552,119 @@ function withoutCookies(headers: Headers | undefined, names: Set<string>): Heade
     .filter((pair) => pair && !names.has(pair.slice(0, Math.max(0, pair.indexOf("="))).trim()));
   copy.set("cookie", kept.join("; "));
   return copy;
+}
+
+/**
+ * The session tokens in every copy of a carrier cookie whose name the `Cookie` header
+ * repeats: the session cookie, a `multiSession()` cookie, or `admin_session`. Readers
+ * disagree on which copy of a repeated name counts. better-call's `getSignedCookie`, which
+ * the gate and most endpoints use, reads the first. `bearer()` rebuilds the header with
+ * Better Auth's `parseCookies`, which keeps the last. So every copy is read here the way
+ * `getSignedCookie` reads the first. A name sent once has no copy beyond the one the gate
+ * has read already.
+ */
+async function readRepeatedCarriers(
+  ctx: HookContext,
+): Promise<{ via: DbscCarrier; token: string; cookie: string }[]> {
+  const sessionCookie = ctx.context.authCookies.sessionToken.name;
+  const adminCookie = ctx.context.createAuthCookie("admin_session").name;
+  const pairs = cookiePairs(ctx.headers);
+  const counts = new Map<string, number>();
+  for (const { name } of pairs) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const carried: { via: DbscCarrier; token: string; cookie: string }[] = [];
+  for (const { name, value } of pairs) {
+    if ((counts.get(name) ?? 0) < 2) continue;
+    let via: DbscCarrier;
+    if (name === sessionCookie) via = "cookie";
+    else if (name === adminCookie) via = "admin-session";
+    else if (name.includes("_multi-")) via = "multi-session";
+    else continue;
+    const signed = await readSignedValue(value, ctx.context.secret);
+    // `admin_session` holds `<token>:<dont remember>`.
+    const token = via === "admin-session" ? signed?.split(":")[0] : signed;
+    if (token) carried.push({ via, token, cookie: name });
+  }
+  return carried;
+}
+
+/**
+ * The session token in the first copy of the cookie `name`, read the way `getSignedCookie`
+ * reads it: a first copy whose signature fails names nothing, whatever the copies after it.
+ */
+async function readFirstSignedCookie(
+  headers: Headers,
+  name: string,
+  secret: string,
+): Promise<string | null> {
+  const first = cookiePairs(headers).find((pair) => pair.name === name);
+  return first ? readSignedValue(first.value, secret) : null;
+}
+
+/**
+ * A copy of `headers` without the cookie copies in `drop`, which maps a cookie name to the
+ * session tokens whose copies go. A copy goes when its value names one of them, signed or
+ * not (`admin_session` holds `<token>:<dont remember>`). The other copies of that name stay,
+ * so a browser's stale copy of a cookie under another Path or Domain costs only that copy.
+ */
+function withoutCopies(headers: Headers | undefined, drop: Map<string, Set<string>>): Headers {
+  const copy = new Headers(headers);
+  const kept = (copy.get("cookie") ?? "")
+    .split(";")
+    .map((pair) => pair.trim())
+    .filter((pair) => {
+      const eq = pair.indexOf("=");
+      const tokens = eq === -1 ? undefined : drop.get(pair.slice(0, eq).trim());
+      if (!tokens) return pair !== "";
+      const value = decodeCookieValue(pair.slice(eq + 1));
+      const dot = value.lastIndexOf(".");
+      const signed = dot < 1 ? value : value.slice(0, dot);
+      return ![...tokens].some((token) => signed === token || signed.startsWith(`${token}:`));
+    });
+  copy.set("cookie", kept.join("; "));
+  return copy;
+}
+
+/** The `name=value` pairs in the `Cookie` header, split the way better-call splits them. */
+function cookiePairs(headers: Headers | undefined): { name: string; value: string }[] {
+  return (headers?.get("cookie") ?? "").split(";").flatMap((pair) => {
+    const eq = pair.indexOf("=");
+    return eq === -1 ? [] : [{ name: pair.slice(0, eq).trim(), value: pair.slice(eq + 1) }];
+  });
+}
+
+/** A raw cookie value decoded the way better-call decodes it: trimmed, unquoted, URI-decoded. */
+function decodeCookieValue(raw: string): string {
+  const value = raw.trim();
+  return tryDecode(value.codePointAt(0) === 0x22 ? value.slice(1, -1) : value);
+}
+
+/**
+ * One raw cookie value read the way better-call's `getSignedCookie` reads it: decoded, then
+ * `<value>.<base64 HMAC-SHA-256 of value under the secret>`. Returns the value, or `null`
+ * when the signature doesn't verify. The signature is decoded with `atob`, as better-call
+ * does, which ignores the unused low bits of the last base64 character. Comparing signature
+ * strings instead would miss a copy spelled another way.
+ */
+async function readSignedValue(raw: string, secret: string): Promise<string | null> {
+  const value = decodeCookieValue(raw);
+  const dot = value.lastIndexOf(".");
+  const signature = value.slice(dot + 1);
+  if (dot < 1 || signature.length !== 44 || !signature.endsWith("=")) return null;
+  const signed = value.slice(0, dot);
+  const encoder = new TextEncoder();
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const mac = Uint8Array.from(atob(signature), (char) => char.charCodeAt(0));
+    return (await crypto.subtle.verify("HMAC", key, mac, encoder.encode(signed))) ? signed : null;
+  } catch {
+    return null;
+  }
 }
 
 function basePath(ctx: HookContext): string {
