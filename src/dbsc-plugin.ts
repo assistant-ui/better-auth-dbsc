@@ -95,7 +95,9 @@ export type DbscEvent =
   /**
    * A refresh for a bound session carried a proof the bound key did not sign: the
    * strongest theft signal. The binding is untouched; revoke the session here if you
-   * would rather sign the owner out than let a thief keep trying.
+   * would rather sign the owner out than let a thief keep trying. A browser whose own
+   * session ended sends one too while a stale copy of the session cookie, naming another
+   * bound session, is still in its jar.
    */
   | { type: "proof_rejected"; sessionId: string; userId: string; reason: string }
   /**
@@ -466,6 +468,13 @@ type SessionState =
       answers: string | null;
     }
   | { kind: "unproven"; session: Session };
+
+/** A live bound session a refresh can renew, and the token its challenges are issued for. */
+interface RefreshTarget {
+  token: string;
+  found: NonNullable<Awaited<ReturnType<AuthContext["internalAdapter"]["findSession"]>>>;
+  binding: DbscBinding;
+}
 
 export type FreshProofState = "off" | "no-session" | "unbound" | "answered" | "challenge";
 export type DbscStatusState = "off" | "no-session" | "unbound" | "bound";
@@ -910,31 +919,43 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   }
 
   /**
-   * The bound session a refresh is for: the session cookie's. While an admin impersonates
-   * someone, that cookie holds the impersonation session, which is never offered DBSC, and
-   * the browser still refreshes the admin's own, kept in `admin_session`. Either way the
-   * proof must come from that session's key.
+   * The bound sessions a refresh can be for, one for each copy of the session cookie, the
+   * first copy first: that copy's session. While an admin impersonates someone, that cookie
+   * holds the impersonation session, which is never offered DBSC, and the browser still
+   * refreshes the admin's own, kept in `admin_session`. Either way the proof must come from
+   * that session's key. Two reads for each copy, as the gate makes.
    */
-  async function refreshTarget(ctx: HookContext) {
+  async function refreshTargets(ctx: HookContext) {
     const live = async (token: string | null | undefined) => {
       const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
       return found && new Date(found.session.expiresAt).getTime() > config.now() ? found : null;
     };
     const store = storeFor(ctx.context);
-    const token = await readSessionToken(ctx);
-    const found = await live(token);
-    if (!token || !found) return "no_session" as const;
-    const binding = await store.find(found.session.id);
-    if (binding) return { token, found, binding };
-
-    const impersonator: unknown = found.session.impersonatedBy;
-    const admin = impersonator ? await readAdminSession(ctx) : null;
-    const adminFound = await live(admin?.token);
-    if (!admin || !adminFound || adminFound.session.userId !== impersonator)
-      return "not_bound" as const;
-    const adminBinding = await store.find(adminFound.session.id);
-    if (!adminBinding) return "not_bound" as const;
-    return { token: admin.token, found: adminFound, binding: adminBinding };
+    const targets: RefreshTarget[] = [];
+    const add = (target: RefreshTarget) => {
+      if (!targets.some(({ binding }) => binding.sessionId === target.binding.sessionId))
+        targets.push(target);
+    };
+    let anyLive = false;
+    for (const token of await sessionCookieTokens(ctx)) {
+      const found = await live(token);
+      if (!found) continue;
+      anyLive = true;
+      const binding = await store.find(found.session.id);
+      if (binding) {
+        add({ token, found, binding });
+        continue;
+      }
+      const impersonator: unknown = found.session.impersonatedBy;
+      const admin = impersonator ? await readAdminSession(ctx) : null;
+      const adminFound = await live(admin?.token);
+      if (!admin || !adminFound || adminFound.session.userId !== impersonator) continue;
+      const adminBinding = await store.find(adminFound.session.id);
+      if (adminBinding) add({ token: admin.token, found: adminFound, binding: adminBinding });
+    }
+    const [first, ...rest] = targets;
+    if (!first) return anyLive ? ("not_bound" as const) : ("no_session" as const);
+    return [first, ...rest] as const;
   }
 
   function appOrigin(ctx: HookContext): string {
@@ -1060,21 +1081,31 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           }
           const proof = parseProofHeader(readDbscHeader(ctx.headers!, "response"));
           if (!proof) throw APIError.from("BAD_REQUEST", DBSC_ERROR_CODES.DBSC_PROOF_REQUIRED);
-          const token = await readSessionToken(ctx);
+          const jti = readUnverifiedChallenge(proof);
+          // A stale copy of the session cookie can come first, so the session registered is
+          // the copy the challenge was issued for, or the first copy when it names none.
+          const tokens = await sessionCookieTokens(ctx);
+          let token = tokens[0] ?? null;
+          let challenge: Awaited<ReturnType<typeof readDbscChallenge>> = null;
+          for (const copy of jti ? tokens : []) {
+            challenge = await readDbscChallenge({
+              secret: ctx.context.secret,
+              purpose: "register",
+              sessionToken: copy,
+              challenge: jti,
+              nowMs: config.now(),
+              ttlSeconds: config.challengeExpiresIn,
+            });
+            if (challenge) {
+              token = copy;
+              break;
+            }
+          }
           const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
           if (!token || !found || new Date(found.session.expiresAt).getTime() <= config.now()) {
             throw APIError.from("UNAUTHORIZED", DBSC_ERROR_CODES.DBSC_SESSION_REQUIRED);
           }
 
-          const jti = readUnverifiedChallenge(proof);
-          const challenge = await readDbscChallenge({
-            secret: ctx.context.secret,
-            purpose: "register",
-            sessionToken: token,
-            challenge: jti,
-            nowMs: config.now(),
-            ttlSeconds: config.challengeExpiresIn,
-          });
           const refused = async (
             reason: DbscRefusalReason,
             error: (typeof DBSC_ERROR_CODES)[keyof typeof DBSC_ERROR_CODES],
@@ -1177,9 +1208,61 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           if (parseSfString(claimedId) !== config.advanced.sessionIdentifier)
             return terminate(ctx, "other_identifier");
 
-          const target = await refreshTarget(ctx);
-          if (typeof target === "string") return terminate(ctx, target);
-          const { token, found, binding } = target;
+          const targets = await refreshTargets(ctx);
+          if (typeof targets === "string") return terminate(ctx, targets);
+          const proof = parseProofHeader(readDbscHeader(ctx.headers!, "response"));
+          const jti = proof && readUnverifiedChallenge(proof);
+          const challengeFor = ({ token }: RefreshTarget) =>
+            readDbscChallenge({
+              secret: ctx.context.secret,
+              purpose: "refresh",
+              sessionToken: token,
+              challenge: jti,
+              nowMs: config.now(),
+              ttlSeconds: config.challengeExpiresIn,
+            });
+          /** `null` when the target's bound key signed the proof, else why not. */
+          const rejection = async ({ binding }: RefreshTarget) => {
+            try {
+              await verifyRefreshProof(proof!, {
+                publicKey: binding.publicKey,
+                challenge: jti!,
+                expectedOrigin: appOrigin(ctx),
+              });
+              return null;
+            } catch (error) {
+              return error instanceof Error && "code" in error
+                ? String(error.code)
+                : "INVALID_PROOF";
+            }
+          };
+
+          // One live bound copy of the session cookie: its session, checked as always. Several:
+          // a stale copy left under another Path or Domain can come first, naming an older
+          // session the browser's key can't prove. So the target is the copy the challenge was issued
+          // for when its key signed the proof, else the first copy whose key did, which gets
+          // a challenge of its own. A challenge never renews another copy's session, and each
+          // copy costs one signature check at most.
+          let [target] = targets;
+          let challenge: Awaited<ReturnType<typeof readDbscChallenge>> = null;
+          for (const copy of jti ? targets : []) {
+            challenge = await challengeFor(copy);
+            if (challenge) {
+              target = copy;
+              break;
+            }
+          }
+          let rejected = challenge ? await rejection(target) : null;
+          if (jti && targets.length > 1 && (!challenge || rejected !== null)) {
+            for (const other of targets) {
+              if (other === target || (await rejection(other)) !== null) continue;
+              target = other;
+              challenge = null;
+              rejected = null;
+              break;
+            }
+          }
+          const { token, found } = target;
           const store = storeFor(ctx.context);
 
           const askAgain = async (reason: "missing_proof" | "stale_challenge" | "replayed") => {
@@ -1187,30 +1270,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             await setRefreshChallenge(ctx, token);
             throw APIError.from("FORBIDDEN", DBSC_ERROR_CODES.DBSC_CHALLENGE_REQUIRED);
           };
-          const proof = parseProofHeader(readDbscHeader(ctx.headers!, "response"));
           if (!proof) return askAgain("missing_proof");
-          const jti = readUnverifiedChallenge(proof);
-          const challenge = await readDbscChallenge({
-            secret: ctx.context.secret,
-            purpose: "refresh",
-            sessionToken: token,
-            challenge: jti,
-            nowMs: config.now(),
-            ttlSeconds: config.challengeExpiresIn,
-          });
           if (!jti || !challenge) return askAgain("stale_challenge");
-          try {
-            await verifyRefreshProof(proof, {
-              publicKey: binding.publicKey,
-              challenge: jti,
-              expectedOrigin: appOrigin(ctx),
-            });
-          } catch (error) {
+          if (rejected !== null) {
             // Not the bound key. A 403 changes nothing for the device that has it, and
             // the challenge is not spent, so garbage cannot lock the owner out.
-            const reason =
-              error instanceof Error && "code" in error ? String(error.code) : "INVALID_PROOF";
-            await emit(ctx, { type: "proof_rejected", ...ids(found.session), reason });
+            await emit(ctx, { type: "proof_rejected", ...ids(found.session), reason: rejected });
             await setRefreshChallenge(ctx, token);
             throw APIError.from("FORBIDDEN", DBSC_ERROR_CODES.DBSC_CHALLENGE_REQUIRED);
           }
@@ -1486,6 +1551,22 @@ async function readSessionToken(ctx: HookContext): Promise<string | null> {
     ctx.context.secret,
   );
   return typeof token === "string" && token ? token : null;
+}
+
+/**
+ * The session token in each copy of the session cookie, the first copy first and each token
+ * once. Better Auth reads only the first copy, and a browser can send a stale copy left
+ * under another Path or Domain ahead of the current one. With no cookie name repeated, it
+ * costs what `readSessionToken` does.
+ */
+async function sessionCookieTokens(ctx: HookContext): Promise<string[]> {
+  const tokens = new Set<string>();
+  const first = await readSessionToken(ctx);
+  if (first) tokens.add(first);
+  for (const { via, token } of await readRepeatedCarriers(ctx)) {
+    if (via === "cookie") tokens.add(token);
+  }
+  return [...tokens];
 }
 
 /** Whether the response sets the session cookie to `token`, read the way `bearer()` reads it. */

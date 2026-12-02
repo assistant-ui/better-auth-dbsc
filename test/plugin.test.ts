@@ -1576,6 +1576,233 @@ for (const dbscLast of [false, true]) {
   });
 }
 
+describe("a stale copy of the session cookie sent first", () => {
+  type Auth = Awaited<ReturnType<typeof createTestAuth>>["auth"];
+
+  /**
+   * A browser that sends `stale` as the first copy of the session cookie, ahead of its jar,
+   * as it does for a cookie left under a Path or Domain the app no longer uses.
+   */
+  class StaleFirstBrowser extends Browser {
+    constructor(
+      auth: Auth,
+      readonly stale: string,
+    ) {
+      super(auth);
+    }
+
+    override send(request: Request, handler?: (request: Request) => Promise<Response>) {
+      const headers = new Headers(request.headers);
+      const jar = this.cookies.size > 0 ? [this.cookieHeader] : [];
+      headers.set("cookie", [`${SESSION_COOKIE}=${this.stale}`, ...jar].join("; "));
+      return super.send(new Request(request, { headers }), handler);
+    }
+  }
+
+  const sessionIdOf = async (browser: Browser) =>
+    ((await browser.getSession())?.session.id as string | undefined) ?? null;
+
+  /**
+   * The user's older session S0, bound to `oldKey` unless `staleBound` is false, left as a
+   * stale copy. Then the same browser signs in again (S1) and holds `device` to register.
+   */
+  const staleThenFresh = async ({ staleBound = true } = {}) => {
+    const events: DbscEvent[] = [];
+    const { auth, clock } = await createTestAuth({ onEvent: (event) => void events.push(event) });
+    const email = `user-${crypto.randomUUID()}@example.com`;
+    const oldKey = await Device.create();
+    let old = new Browser(auth);
+    if (staleBound) ({ browser: old } = await signUpAndBind(auth, { email, device: oldKey }));
+    else await old.signUp(email);
+    const stale = (await old.getSession())!.session;
+    const browser = new StaleFirstBrowser(auth, old.cookies.get(SESSION_COOKIE)!);
+    const signIn = await browser.signIn(email);
+    expect(signIn.status).toBe(200);
+    const offered = challengeFrom(signIn.headers.get("secure-session-registration"));
+    const device = await Device.create();
+    /** A jar that holds only S1, and the browser's bound cookie when it has one. */
+    const freshAlone = () => {
+      const alone = new Browser(auth);
+      alone.cookies.set(SESSION_COOKIE, browser.cookies.get(SESSION_COOKIE)!);
+      const bound = browser.cookies.get(BOUND_COOKIE);
+      if (bound) alone.cookies.set(BOUND_COOKIE, bound);
+      return alone;
+    };
+    const fresh = (await freshAlone().getSession())!.session;
+    /** Whether the browser's bound cookie proves S1. */
+    const provesFresh = async () => (await freshAlone().status()) === "bound";
+    /** Binds S1 from a jar that holds only S1, so refresh is tested apart from registration. */
+    const bindFresh = async () => {
+      const alone = freshAlone();
+      const register = await alone.register(await device.registrationProof(offered));
+      expect(register.status).toBe(200);
+      browser.cookies.set(BOUND_COOKIE, alone.cookies.get(BOUND_COOKIE)!);
+      return register;
+    };
+    return {
+      auth,
+      clock,
+      events,
+      browser,
+      device,
+      offered,
+      oldKey,
+      stale,
+      fresh,
+      provesFresh,
+      bindFresh,
+    };
+  };
+
+  /** Refreshes like Chrome without a cached challenge: signs each challenge a 403 carries. */
+  const refreshFollowing = async (browser: Browser, device: Device) => {
+    let response = await browser.refresh();
+    const statuses = [response.status];
+    while (response.status === 403 && statuses.length < 4) {
+      const challenge = challengeFrom(response.headers.get("secure-session-challenge"));
+      response = await browser.refresh(await device.refreshProof(challenge));
+      statuses.push(response.status);
+    }
+    return statuses;
+  };
+
+  it.each([
+    ["bound", true],
+    ["plain", false],
+  ])("registers the new session behind a %s stale copy", async (_, staleBound) => {
+    const { browser, device, offered, events, fresh, provesFresh } = await staleThenFresh({
+      staleBound,
+    });
+    const register = await browser.register(await device.registrationProof(offered));
+    expect(register.status).toBe(200);
+    expect(events).toContainEqual({
+      type: "registered",
+      sessionId: fresh.id,
+      userId: fresh.userId,
+    });
+    expect(events.filter(({ type }) => type === "registration_refused")).toEqual([]);
+    expect(await provesFresh()).toBe(true);
+  });
+
+  it.each([
+    ["bound", true],
+    ["plain", false],
+  ])(
+    "keeps the new session signed in across refreshes behind a %s stale copy, with no proof_rejected",
+    async (_, staleBound) => {
+      const { browser, device, events, clock, stale, fresh, provesFresh, bindFresh } =
+        await staleThenFresh({ staleBound });
+      const register = await bindFresh();
+      // A plain stale copy is never dropped, so endpoints still read it first.
+      const own = staleBound ? fresh.id : stale.id;
+      const start = clock.ms;
+      // Chrome signs the challenge the last answer carried when the bound cookie lapses.
+      let cached = challengeFrom(register.headers.get("secure-session-challenge"));
+      for (const at of [300, 600, 900]) {
+        clock.ms = start + at * 1000;
+        browser.cookies.delete(BOUND_COOKIE);
+        const refresh = await browser.refresh(await device.refreshProof(cached));
+        const ended = (await refresh.clone().json()).continue === false;
+        expect({ at, status: refresh.status, ended }).toEqual({ at, status: 200, ended: false });
+        cached = challengeFrom(refresh.headers.get("secure-session-challenge"));
+        expect({ at, proven: await provesFresh() }).toEqual({ at, proven: true });
+        expect({ at, session: await sessionIdOf(browser) }).toEqual({ at, session: own });
+      }
+      // Without a challenge in hand, a bound stale copy gets the first challenge, then the
+      // browser's own session gets one, then a cookie.
+      clock.ms = start + 1200 * 1000;
+      browser.cookies.delete(BOUND_COOKIE);
+      const trips = staleBound ? [403, 403, 200] : [403, 200];
+      expect(await refreshFollowing(browser, device)).toEqual(trips);
+      expect(await provesFresh()).toBe(true);
+      expect(await sessionIdOf(browser)).toBe(own);
+      expect(events.filter(({ type }) => type === "proof_rejected")).toEqual([]);
+    },
+  );
+
+  it("refuses a challenge issued for another copy, and challenges the copy the key proves", async () => {
+    const { browser, device, events, stale, fresh, bindFresh } = await staleThenFresh();
+    await bindFresh();
+    browser.cookies.delete(BOUND_COOKIE);
+    // A proof-less refresh is challenged for the first copy, the stale one.
+    const challenged = await browser.refresh();
+    const forStale = challengeFrom(challenged.headers.get("secure-session-challenge"));
+    expect(events.at(-1)).toEqual({
+      type: "refresh_challenged",
+      sessionId: stale.id,
+      userId: stale.userId,
+      reason: "missing_proof",
+    });
+
+    const refused = await browser.refresh(await device.refreshProof(forStale));
+    expect(refused.status).toBe(403);
+    expect(browser.cookies.has(BOUND_COOKIE)).toBe(false);
+    expect(events.at(-1)).toEqual({
+      type: "refresh_challenged",
+      sessionId: fresh.id,
+      userId: fresh.userId,
+      reason: "stale_challenge",
+    });
+    const own = challengeFrom(refused.headers.get("secure-session-challenge"));
+    expect((await browser.refresh(await device.refreshProof(own))).status).toBe(200);
+    expect(events.filter(({ type }) => type === "proof_rejected")).toEqual([]);
+  });
+
+  /** A browser that sends both copies of the session cookie in `order`, and no bound cookie. */
+  const sendingBoth = (auth: Auth, [first, second]: readonly [string, string]) => {
+    const holder = new StaleFirstBrowser(auth, first);
+    holder.cookies.set(SESSION_COOKIE, second);
+    return holder;
+  };
+
+  it("lets the old key refresh only the old session, in either order", async () => {
+    const { auth, clock, browser, oldKey, stale, bindFresh } = await staleThenFresh();
+    await bindFresh();
+    const fresh = browser.cookies.get(SESSION_COOKIE)!;
+    for (const [order, trips] of [
+      [
+        [browser.stale, fresh],
+        [403, 200],
+      ],
+      [
+        [fresh, browser.stale],
+        [403, 403, 200],
+      ],
+    ] as const) {
+      // A later challenge, so the old session's last refresh doesn't make this one a replay.
+      clock.advance(1);
+      const holder = sendingBoth(auth, order);
+      expect(await refreshFollowing(holder, oldKey)).toEqual(trips);
+      // The bound cookie it got proves the old session, never the new one.
+      expect(await sessionIdOf(holder)).toBe(stale.id);
+      const newOnly = new Browser(auth);
+      newOnly.cookies.set(SESSION_COOKIE, fresh);
+      newOnly.cookies.set(BOUND_COOKIE, holder.cookies.get(BOUND_COOKIE)!);
+      expect(await newOnly.getSession()).toBeNull();
+    }
+  });
+
+  it("refuses a key bound to neither session, in either order", async () => {
+    const { auth, browser, events, stale, fresh, bindFresh } = await staleThenFresh();
+    await bindFresh();
+    const freshCookie = browser.cookies.get(SESSION_COOKIE)!;
+    const stranger = await Device.create();
+    for (const order of [
+      [browser.stale, freshCookie],
+      [freshCookie, browser.stale],
+    ] as const) {
+      const holder = sendingBoth(auth, order);
+      expect(await refreshFollowing(holder, stranger)).toEqual([403, 403, 403, 403]);
+      expect(holder.cookies.has(BOUND_COOKIE)).toBe(false);
+    }
+    // A key bound to no copy is a real rejection, reported for the copy it was challenged for.
+    const rejected = events.flatMap((event) =>
+      event.type === "proof_rejected" ? [event.sessionId] : [],
+    );
+    expect(new Set(rejected)).toEqual(new Set([stale.id, fresh.id]));
+  });
+});
+
 const readsSession = createAuthMiddleware(async (ctx) => {
   await getSessionFromCtx(ctx);
 });
