@@ -9,6 +9,7 @@ import {
   type DbscScopeRule,
   type DbscSessionConfig,
 } from "./core/config.ts";
+import { DbscError } from "./core/errors.ts";
 import {
   formatChallengeHeader,
   formatRegistrationHeader,
@@ -971,8 +972,18 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     return [first, ...rest] as const;
   }
 
+  /**
+   * The origin the DBSC session covers. With neither `scope.origin` nor a `baseURL`, there is
+   * none to check a proof against or to answer with. Register and refresh first read it in
+   * their proof check, so they refuse the proof before writing or answering anything.
+   */
   function appOrigin(ctx: HookContext): string {
-    return config.scope.origin ?? new URL(ctx.context.baseURL).origin;
+    const origin = config.scope.origin ?? endpointOrigin(ctx);
+    if (origin) return origin;
+    throw new DbscError(
+      "AUDIENCE_MISMATCH",
+      "The DBSC proof's `aud` can't be checked: this `auth.api` call has no `baseURL`. Set Better Auth's `baseURL`, or dbsc()'s `scope.origin`.",
+    );
   }
 
   /**
@@ -981,8 +992,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * `scope.origin` is the site, and when `baseURL` is an address the browser never calls.
    */
   function audienceOrigins(ctx: HookContext): string[] {
-    const endpoint = new URL(ctx.context.baseURL).origin;
     const scope = appOrigin(ctx);
+    const endpoint = endpointOrigin(ctx) ?? scope;
     return scope === endpoint ? [endpoint] : [endpoint, scope];
   }
 
@@ -1814,8 +1825,21 @@ async function readSignedValue(raw: string, secret: string): Promise<string | nu
   }
 }
 
+/**
+ * The origin of Better Auth's `baseURL`, or `null` without one. With neither `baseURL` nor
+ * `BETTER_AUTH_URL` set, Better Auth fills it in from each HTTP request only, so a direct
+ * `auth.api` call, such as a sign-in from a server action, sees `""`.
+ */
+function endpointOrigin(ctx: HookContext): string | null {
+  return ctx.context.baseURL ? new URL(ctx.context.baseURL).origin : null;
+}
+
 function basePath(ctx: HookContext): string {
-  return new URL(ctx.context.baseURL).pathname.replace(/\/+$/, "");
+  // Without a `baseURL`, the router serves `basePath`, with the leading `/` Better Auth adds.
+  const path = ctx.context.baseURL
+    ? new URL(ctx.context.baseURL).pathname
+    : ctx.context.options.basePath || "/api/auth";
+  return `${path.startsWith("/") ? "" : "/"}${path}`.replace(/\/+$/, "");
 }
 
 function isExcluded(path: string | undefined, exclude: string[]): boolean {
