@@ -16,8 +16,8 @@ Only the latest release gets fixes. Upgrade before reporting if you can.
 
 | Version | Supported |
 |---|---|
-| 0.2.0 and later | Yes |
-| 0.1.1 and earlier | No. 0.2.0 fixes a bound session read by another hook before `dbsc()`'s check took effect, which let a copied cookie act as the owner. 0.1.0 and earlier also miss 0.1.1's fixes for stored device-key validation on refresh and revoked sessions served from the cookie cache. |
+| 0.3.0 and later | Yes |
+| 0.2.x and earlier | No. 0.3.0 fixes a copied plain session cookie getting a session of its user bound to the copier's own key, which then passed `unbound: "deny"`, through `multiSession()`'s set-active, `oneTimeToken()`'s verify, `deviceAuthorization()` with `bearer()`, or `twoFactor()`'s enable and disable with `allowPasswordless`. It also fixes a cookie name sent twice with `bearer()` getting a copied `multiSession()` or `admin_session` cookie past the check, `unbound` policies skipping a session that `apiKey({ enableSessionForAPIKeys: true })` builds when listed before `dbsc()`, and, with `onEvent` set, a password change or reset that revokes sessions hanging, reproduced with Better Auth 1.7.27 on SQLite, where every later request hung too. 0.1.1 and earlier also miss 0.2.0's fix for a bound session read by another hook before `dbsc()`'s check took effect, which let a copied cookie act as the owner, and 0.1.0 and earlier miss 0.1.1's fixes for stored device-key validation on refresh and revoked sessions served from the cookie cache. |
 
 ## What counts
 
