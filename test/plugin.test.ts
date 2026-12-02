@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import {
+  APIError,
   createAuthEndpoint,
   createAuthMiddleware,
   dispatchAuthEndpoint,
@@ -982,26 +983,33 @@ describe("which sessions are offered DBSC", () => {
     },
   );
 
-  // `/change-password` deletes the request's session inside a transaction.
-  it("offers DBSC for the session /change-password replaces only when it was bound", async () => {
-    const { auth } = await createTestAuth();
-    const body = {
-      currentPassword: "correct-horse-battery",
-      newPassword: "another-horse-battery",
-      revokeOtherSessions: true,
-    };
-    const plain = new Browser(auth);
-    await plain.signUp();
-    const fromPlain = await plain.post("/change-password", body);
-    expect(fromPlain.status).toBe(200);
-    expect(fromPlain.headers.get("secure-session-registration")).toBeNull();
+  // `/change-password` deletes the request's session inside a transaction. With `onEvent`,
+  // the delete hook also reads the binding there.
+  it.each<[string, DbscOptions]>([
+    ["", {}],
+    [", with onEvent", { onEvent: () => {} }],
+  ])(
+    "offers DBSC for the session /change-password replaces only when it was bound%s",
+    async (_, pluginOptions) => {
+      const { auth } = await createTestAuth(pluginOptions, cheapPasswords);
+      const body = {
+        currentPassword: "correct-horse-battery",
+        newPassword: "another-horse-battery",
+        revokeOtherSessions: true,
+      };
+      const plain = new Browser(auth);
+      await plain.signUp();
+      const fromPlain = await settled(plain.post("/change-password", body));
+      expect(fromPlain.status).toBe(200);
+      expect(fromPlain.headers.get("secure-session-registration")).toBeNull();
 
-    const { browser } = await signUpAndBind(auth);
-    const fromBound = await browser.post("/change-password", body);
-    expect(fromBound.status).toBe(200);
-    await bindFrom(browser, fromBound);
-    expect(await browser.status()).toBe("bound");
-  });
+      const { browser } = await signUpAndBind(auth);
+      const fromBound = await settled(browser.post("/change-password", body));
+      expect(fromBound.status).toBe(200);
+      await bindFrom(browser, fromBound);
+      expect(await browser.status()).toBe("bound");
+    },
+  );
 
   it.each(Object.entries(replacements))(
     "offers DBSC for a session that replaces a bound one: %s",
@@ -1028,6 +1036,36 @@ describe("which sessions are offered DBSC", () => {
     expect(await browser.status()).toBe("bound");
   });
 });
+
+/**
+ * `promise`, or a failure once it has been pending for `ms`. A request stuck on a database
+ * lock never settles, and this fails the test instead of leaving it waiting.
+ */
+async function settled<T>(promise: Promise<T>, ms = 3000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Still pending after ${ms} ms.`)), ms);
+  });
+  try {
+    return await Promise.race([promise, stuck]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Better Auth with passwords stored as they are, for tests that bound how long a request may
+ * take: on a loaded machine, scrypt alone can take seconds.
+ */
+const cheapPasswords = {
+  emailAndPassword: {
+    enabled: true,
+    password: {
+      hash: async (password: string) => password,
+      verify: async ({ hash, password }: { hash: string; password: string }) => hash === password,
+    },
+  },
+} satisfies Partial<BetterAuthOptions>;
 
 /** Registers a new device key from the offer in `response`, as Chrome would. */
 async function bindFrom(browser: Browser, response: Response) {
@@ -1604,6 +1642,233 @@ for (const dbscLast of [false, true]) {
   });
 }
 
+describe("a stale copy of the session cookie sent first", () => {
+  type Auth = Awaited<ReturnType<typeof createTestAuth>>["auth"];
+
+  /**
+   * A browser that sends `stale` as the first copy of the session cookie, ahead of its jar,
+   * as it does for a cookie left under a Path or Domain the app no longer uses.
+   */
+  class StaleFirstBrowser extends Browser {
+    constructor(
+      auth: Auth,
+      readonly stale: string,
+    ) {
+      super(auth);
+    }
+
+    override send(request: Request, handler?: (request: Request) => Promise<Response>) {
+      const headers = new Headers(request.headers);
+      const jar = this.cookies.size > 0 ? [this.cookieHeader] : [];
+      headers.set("cookie", [`${SESSION_COOKIE}=${this.stale}`, ...jar].join("; "));
+      return super.send(new Request(request, { headers }), handler);
+    }
+  }
+
+  const sessionIdOf = async (browser: Browser) =>
+    ((await browser.getSession())?.session.id as string | undefined) ?? null;
+
+  /**
+   * The user's older session S0, bound to `oldKey` unless `staleBound` is false, left as a
+   * stale copy. Then the same browser signs in again (S1) and holds `device` to register.
+   */
+  const staleThenFresh = async ({ staleBound = true } = {}) => {
+    const events: DbscEvent[] = [];
+    const { auth, clock } = await createTestAuth({ onEvent: (event) => void events.push(event) });
+    const email = `user-${crypto.randomUUID()}@example.com`;
+    const oldKey = await Device.create();
+    let old = new Browser(auth);
+    if (staleBound) ({ browser: old } = await signUpAndBind(auth, { email, device: oldKey }));
+    else await old.signUp(email);
+    const stale = (await old.getSession())!.session;
+    const browser = new StaleFirstBrowser(auth, old.cookies.get(SESSION_COOKIE)!);
+    const signIn = await browser.signIn(email);
+    expect(signIn.status).toBe(200);
+    const offered = challengeFrom(signIn.headers.get("secure-session-registration"));
+    const device = await Device.create();
+    /** A jar that holds only S1, and the browser's bound cookie when it has one. */
+    const freshAlone = () => {
+      const alone = new Browser(auth);
+      alone.cookies.set(SESSION_COOKIE, browser.cookies.get(SESSION_COOKIE)!);
+      const bound = browser.cookies.get(BOUND_COOKIE);
+      if (bound) alone.cookies.set(BOUND_COOKIE, bound);
+      return alone;
+    };
+    const fresh = (await freshAlone().getSession())!.session;
+    /** Whether the browser's bound cookie proves S1. */
+    const provesFresh = async () => (await freshAlone().status()) === "bound";
+    /** Binds S1 from a jar that holds only S1, so refresh is tested apart from registration. */
+    const bindFresh = async () => {
+      const alone = freshAlone();
+      const register = await alone.register(await device.registrationProof(offered));
+      expect(register.status).toBe(200);
+      browser.cookies.set(BOUND_COOKIE, alone.cookies.get(BOUND_COOKIE)!);
+      return register;
+    };
+    return {
+      auth,
+      clock,
+      events,
+      browser,
+      device,
+      offered,
+      oldKey,
+      stale,
+      fresh,
+      provesFresh,
+      bindFresh,
+    };
+  };
+
+  /** Refreshes like Chrome without a cached challenge: signs each challenge a 403 carries. */
+  const refreshFollowing = async (browser: Browser, device: Device) => {
+    let response = await browser.refresh();
+    const statuses = [response.status];
+    while (response.status === 403 && statuses.length < 4) {
+      const challenge = challengeFrom(response.headers.get("secure-session-challenge"));
+      response = await browser.refresh(await device.refreshProof(challenge));
+      statuses.push(response.status);
+    }
+    return statuses;
+  };
+
+  it.each([
+    ["bound", true],
+    ["plain", false],
+  ])("registers the new session behind a %s stale copy", async (_, staleBound) => {
+    const { browser, device, offered, events, fresh, provesFresh } = await staleThenFresh({
+      staleBound,
+    });
+    const register = await browser.register(await device.registrationProof(offered));
+    expect(register.status).toBe(200);
+    expect(events).toContainEqual({
+      type: "registered",
+      sessionId: fresh.id,
+      userId: fresh.userId,
+    });
+    expect(events.filter(({ type }) => type === "registration_refused")).toEqual([]);
+    expect(await provesFresh()).toBe(true);
+  });
+
+  it.each([
+    ["bound", true],
+    ["plain", false],
+  ])(
+    "keeps the new session signed in across refreshes behind a %s stale copy, with no proof_rejected",
+    async (_, staleBound) => {
+      const { browser, device, events, clock, stale, fresh, provesFresh, bindFresh } =
+        await staleThenFresh({ staleBound });
+      const register = await bindFresh();
+      // A plain stale copy is never dropped, so endpoints still read it first.
+      const own = staleBound ? fresh.id : stale.id;
+      const start = clock.ms;
+      // Chrome signs the challenge the last answer carried when the bound cookie lapses.
+      let cached = challengeFrom(register.headers.get("secure-session-challenge"));
+      for (const at of [300, 600, 900]) {
+        clock.ms = start + at * 1000;
+        browser.cookies.delete(BOUND_COOKIE);
+        const refresh = await browser.refresh(await device.refreshProof(cached));
+        const ended = (await refresh.clone().json()).continue === false;
+        expect({ at, status: refresh.status, ended }).toEqual({ at, status: 200, ended: false });
+        cached = challengeFrom(refresh.headers.get("secure-session-challenge"));
+        expect({ at, proven: await provesFresh() }).toEqual({ at, proven: true });
+        expect({ at, session: await sessionIdOf(browser) }).toEqual({ at, session: own });
+      }
+      // Without a challenge in hand, a bound stale copy gets the first challenge, then the
+      // browser's own session gets one, then a cookie.
+      clock.ms = start + 1200 * 1000;
+      browser.cookies.delete(BOUND_COOKIE);
+      const trips = staleBound ? [403, 403, 200] : [403, 200];
+      expect(await refreshFollowing(browser, device)).toEqual(trips);
+      expect(await provesFresh()).toBe(true);
+      expect(await sessionIdOf(browser)).toBe(own);
+      expect(events.filter(({ type }) => type === "proof_rejected")).toEqual([]);
+    },
+  );
+
+  it("refuses a challenge issued for another copy, and challenges the copy the key proves", async () => {
+    const { browser, device, events, stale, fresh, bindFresh } = await staleThenFresh();
+    await bindFresh();
+    browser.cookies.delete(BOUND_COOKIE);
+    // A proof-less refresh is challenged for the first copy, the stale one.
+    const challenged = await browser.refresh();
+    const forStale = challengeFrom(challenged.headers.get("secure-session-challenge"));
+    expect(events.at(-1)).toEqual({
+      type: "refresh_challenged",
+      sessionId: stale.id,
+      userId: stale.userId,
+      reason: "missing_proof",
+    });
+
+    const refused = await browser.refresh(await device.refreshProof(forStale));
+    expect(refused.status).toBe(403);
+    expect(browser.cookies.has(BOUND_COOKIE)).toBe(false);
+    expect(events.at(-1)).toEqual({
+      type: "refresh_challenged",
+      sessionId: fresh.id,
+      userId: fresh.userId,
+      reason: "stale_challenge",
+    });
+    const own = challengeFrom(refused.headers.get("secure-session-challenge"));
+    expect((await browser.refresh(await device.refreshProof(own))).status).toBe(200);
+    expect(events.filter(({ type }) => type === "proof_rejected")).toEqual([]);
+  });
+
+  /** A browser that sends both copies of the session cookie in `order`, and no bound cookie. */
+  const sendingBoth = (auth: Auth, [first, second]: readonly [string, string]) => {
+    const holder = new StaleFirstBrowser(auth, first);
+    holder.cookies.set(SESSION_COOKIE, second);
+    return holder;
+  };
+
+  it("lets the old key refresh only the old session, in either order", async () => {
+    const { auth, clock, browser, oldKey, stale, bindFresh } = await staleThenFresh();
+    await bindFresh();
+    const fresh = browser.cookies.get(SESSION_COOKIE)!;
+    for (const [order, trips] of [
+      [
+        [browser.stale, fresh],
+        [403, 200],
+      ],
+      [
+        [fresh, browser.stale],
+        [403, 403, 200],
+      ],
+    ] as const) {
+      // A later challenge, so the old session's last refresh doesn't make this one a replay.
+      clock.advance(1);
+      const holder = sendingBoth(auth, order);
+      expect(await refreshFollowing(holder, oldKey)).toEqual(trips);
+      // The bound cookie it got proves the old session, never the new one.
+      expect(await sessionIdOf(holder)).toBe(stale.id);
+      const newOnly = new Browser(auth);
+      newOnly.cookies.set(SESSION_COOKIE, fresh);
+      newOnly.cookies.set(BOUND_COOKIE, holder.cookies.get(BOUND_COOKIE)!);
+      expect(await newOnly.getSession()).toBeNull();
+    }
+  });
+
+  it("refuses a key bound to neither session, in either order", async () => {
+    const { auth, browser, events, stale, fresh, bindFresh } = await staleThenFresh();
+    await bindFresh();
+    const freshCookie = browser.cookies.get(SESSION_COOKIE)!;
+    const stranger = await Device.create();
+    for (const order of [
+      [browser.stale, freshCookie],
+      [freshCookie, browser.stale],
+    ] as const) {
+      const holder = sendingBoth(auth, order);
+      expect(await refreshFollowing(holder, stranger)).toEqual([403, 403, 403, 403]);
+      expect(holder.cookies.has(BOUND_COOKIE)).toBe(false);
+    }
+    // A key bound to no copy is a real rejection, reported for the copy it was challenged for.
+    const rejected = events.flatMap((event) =>
+      event.type === "proof_rejected" ? [event.sessionId] : [],
+    );
+    expect(new Set(rejected)).toEqual(new Set([stale.id, fresh.id]));
+  });
+});
+
 const readsSession = createAuthMiddleware(async (ctx) => {
   await getSessionFromCtx(ctx);
 });
@@ -1688,6 +1953,25 @@ for (const [where, withReader] of readers) {
       expect((await plain.fetch("/list-sessions")).status).toBe(200);
       expect((await plain.post("/update-user", { name: "Plain" })).status).toBe(200);
       expect((await plain.getSession())?.user.name).toBe("Plain");
+    });
+
+    it("applies freshProof to the session it read", async () => {
+      const { auth, clock } = await withReader({
+        freshProof: { paths: { "/update-user": { unbound: "deny" } } },
+      });
+      const plain = new Browser(auth);
+      await plain.signUp();
+      const denied = await plain.post("/update-user", { name: "Plain" });
+      expect((await denied.json()).code).toBe("DBSC_BINDING_REQUIRED");
+
+      // The bound session read here is checked as bound, never as plain.
+      const { browser, device } = await signUpAndBind(auth);
+      clock.advance(1);
+      const challenged = await browser.post("/update-user", { name: "Owner" });
+      expect((await challenged.json()).code).toBe("DBSC_FRESH_PROOF_REQUIRED");
+      clock.advance(1);
+      await refreshLikeChrome(browser, device);
+      expect((await browser.post("/update-user", { name: "Owner" })).status).toBe(200);
     });
 
     it("refuses a bound session carried by a bearer token", async () => {
@@ -2341,6 +2625,9 @@ describe("freshProof unbound policies", () => {
     );
     const plain = new Browser(auth);
     await plain.signUp();
+    // Better Auth stamps `createdAt` with real time, not this clock, which stopped before
+    // sign-up. Start the clock there so a slow sign-up can't keep the session fresh.
+    clock.ms = new Date((await plain.getSession())!.session.createdAt as string).getTime();
     expect((await plain.post("/update-user", { name: "x" })).status).toBe(200);
     clock.advance(61);
     const stale = await plain.post("/update-user", { name: "x" });
@@ -2372,6 +2659,153 @@ describe("freshProof unbound policies", () => {
     });
     expect(response.status).toBe(403);
     expect((await response.json()).code).toBe("SESSION_NOT_FRESH");
+  });
+});
+
+/**
+ * Stands in for `apiKey({ enableSessionForAPIKeys: true })` from `@better-auth/api-key`,
+ * which isn't a dependency here. Its before hook (1.7.27, `dist/index.mjs` lines 2348–2428)
+ * reads only the API key header, never a cookie, and puts a session built from the key on
+ * `ctx.context.session`: the key as its token, the key's id as its id, and the request time
+ * as `createdAt`. No session row stands behind it. It also calls `markSessionOutsideStore`,
+ * which none of the endpoints tested here read. `keys` maps a key to its id and user.
+ */
+function apiKeySessions(keys: Map<string, { id: string; userId: string }>) {
+  return {
+    id: "api-key-sessions",
+    hooks: {
+      before: [
+        {
+          matcher: (ctx) => !!ctx.headers?.get("x-api-key"),
+          handler: createAuthMiddleware(async (ctx) => {
+            const key = ctx.headers!.get("x-api-key")!;
+            const apiKey = keys.get(key);
+            const user = apiKey && (await ctx.context.internalAdapter.findUserById(apiKey.userId));
+            if (!apiKey || !user) throw new APIError("UNAUTHORIZED");
+            const session = {
+              user,
+              session: {
+                id: apiKey.id,
+                token: key,
+                userId: apiKey.userId,
+                userAgent: ctx.request?.headers.get("user-agent") ?? null,
+                ipAddress: null,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+                expiresAt: new Date(Date.now() + 604_800_000),
+              },
+            };
+            ctx.context.session = session;
+            if (ctx.path === "/get-session") return session;
+            return { context: ctx };
+          }),
+        },
+      ],
+    },
+  } satisfies BetterAuthPlugin;
+}
+
+describe("sessions other plugins build", () => {
+  /** `apiKeySessions()` listed before `dbsc()`, as the README advises. */
+  async function withApiKeys(pluginOptions: DbscOptions, extra: Partial<BetterAuthOptions> = {}) {
+    const keys = new Map<string, { id: string; userId: string }>();
+    const created = await createTestAuth(
+      pluginOptions,
+      { ...extra, plugins: [apiKeySessions(keys)] },
+      { dbscLast: true },
+    );
+    /** A new API key for the browser's user, and the id its session gets. */
+    const keyFor = async (browser: Browser) => {
+      const key = `key-${crypto.randomUUID()}`;
+      const apiKey = { id: `id-${key}`, userId: String((await browser.getSession())!.user.id) };
+      keys.set(key, apiKey);
+      return { key, ...apiKey };
+    };
+    /** `/update-user` with only the API key, from a browser holding no cookies. */
+    const updateWith = (key: string, name: string) =>
+      new Browser(created.auth).fetch("/update-user", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: ORIGIN, "x-api-key": key },
+        body: JSON.stringify({ name }),
+      });
+    return { ...created, keyFor, updateWith };
+  }
+
+  it("denies a session apiKey() builds on paths that need a device-bound session", async () => {
+    const events: DbscEvent[] = [];
+    const { auth, clock, keyFor, updateWith } = await withApiKeys({
+      freshProof: { paths: { "/update-user": { unbound: "deny" } } },
+      onEvent: (event) => void events.push(event),
+    });
+    const plain = new Browser(auth);
+    await plain.signUp();
+    const plainKey = await keyFor(plain);
+    const refused = await updateWith(plainKey.key, "via api key");
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).code).toBe("DBSC_BINDING_REQUIRED");
+    expect(events).toContainEqual({
+      type: "unbound_refused",
+      sessionId: plainKey.id,
+      userId: plainKey.userId,
+      action: "/update-user",
+      policy: "deny",
+    });
+    expect((await plain.getSession())?.user.name).toBe("Test User");
+
+    // A bound user's key is still a credential nothing binds.
+    const { browser, device } = await signUpAndBind(auth);
+    const boundKey = await keyFor(browser);
+    expect((await updateWith(boundKey.key, "via api key")).status).toBe(403);
+    // Next to the bound browser's cookies, the endpoint would act as the key's session.
+    const both = await browser.fetch("/update-user", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN, "x-api-key": boundKey.key },
+      body: JSON.stringify({ name: "via api key" }),
+    });
+    expect(both.status).toBe(403);
+    expect((await both.json()).code).toBe("DBSC_BINDING_REQUIRED");
+
+    // The bound browser on its own still gets there with a fresh proof.
+    clock.advance(1);
+    const challenged = await browser.post("/update-user", { name: "Owner" });
+    expect((await challenged.json()).code).toBe("DBSC_FRESH_PROOF_REQUIRED");
+    clock.advance(1);
+    await refreshLikeChrome(browser, device);
+    expect((await browser.post("/update-user", { name: "Owner" })).status).toBe(200);
+    expect((await browser.getSession())?.user.name).toBe("Owner");
+
+    // The status helpers read the session cookie and the bearer token only.
+    const headers = new Headers({ "x-api-key": plainKey.key });
+    expect((await auth.api.getDbscStatus({ headers })).state).toBe("no-session");
+  });
+
+  it("asks a session apiKey() builds to be recent under fresh-session", async () => {
+    const { auth, clock, keyFor, updateWith } = await withApiKeys(
+      { freshProof: { paths: ["/update-user"], unbound: "fresh-session" } },
+      { session: { freshAge: 60 } },
+    );
+    const plain = new Browser(auth);
+    await plain.signUp();
+    const { key } = await keyFor(plain);
+    // `apiKey()` dates its session to the request, so in an app it always passes, as it
+    // passes Better Auth's own fresh-session check. The plugin's clock moved an hour past
+    // that date shows the policy reads it.
+    expect((await updateWith(key, "recent")).status).toBe(200);
+    clock.advance(3600);
+    const stale = await updateWith(key, "stale");
+    expect(stale.status).toBe(403);
+    expect((await stale.json()).code).toBe("SESSION_NOT_FRESH");
+  });
+
+  it("lets a session apiKey() builds through where unbound sessions are allowed", async () => {
+    const { auth, keyFor, updateWith } = await withApiKeys({
+      freshProof: { paths: { "/update-user": {} } },
+    });
+    const plain = new Browser(auth);
+    await plain.signUp();
+    const { key } = await keyFor(plain);
+    expect((await updateWith(key, "via api key")).status).toBe(200);
+    expect((await plain.getSession())?.user.name).toBe("via api key");
   });
 });
 
@@ -2476,6 +2910,154 @@ describe("onEvent", () => {
     await plain.signUp();
     await plain.post("/sign-out", {});
     expect(released()).toHaveLength(2);
+  });
+
+  // Better Auth 1.7.8 and later delete these sessions inside a transaction, which holds the
+  // in-memory SQLite database's one connection until it commits.
+  const transactionalDeletes: Record<
+    string,
+    {
+      options: (inbox: string[]) => Partial<BetterAuthOptions>;
+      run: (user: {
+        owner: Browser;
+        guest: Browser;
+        email: string;
+        inbox: string[];
+      }) => Promise<Response>;
+    }
+  > = {
+    "/change-password": {
+      options: () => cheapPasswords,
+      run: ({ owner }) =>
+        owner.post("/change-password", {
+          currentPassword: "correct-horse-battery",
+          newPassword: "another-horse-battery",
+          revokeOtherSessions: true,
+        }),
+    },
+    "/reset-password": {
+      options: (inbox) => ({
+        emailAndPassword: {
+          ...cheapPasswords.emailAndPassword,
+          revokeSessionsOnPasswordReset: true,
+          sendResetPassword: async ({ token }) => void inbox.push(token),
+        },
+      }),
+      run: async ({ guest, email, inbox }) => {
+        expect((await guest.post("/request-password-reset", { email })).status).toBe(200);
+        return guest.post("/reset-password", {
+          token: inbox.at(-1),
+          newPassword: "another-horse-battery",
+        });
+      },
+    },
+    "/email-otp/reset-password": {
+      options: (inbox) => ({
+        emailAndPassword: {
+          ...cheapPasswords.emailAndPassword,
+          revokeSessionsOnPasswordReset: true,
+        },
+        plugins: [emailOTP({ sendVerificationOTP: async ({ otp }) => void inbox.push(otp) })],
+      }),
+      run: async ({ guest, email, inbox }) => {
+        expect((await guest.post("/email-otp/request-password-reset", { email })).status).toBe(200);
+        return guest.post("/email-otp/reset-password", {
+          email,
+          otp: inbox.at(-1),
+          password: "another-horse-battery",
+        });
+      },
+    },
+  };
+
+  it.each(Object.entries(transactionalDeletes))(
+    "reports released once %s commits, for the bound session only",
+    async (_, { options, run }) => {
+      const inbox: string[] = [];
+      const events: { event: DbscEvent; inTransaction: boolean }[] = [];
+      const { auth, database } = await createTestAuth(
+        { onEvent: (event) => void events.push({ event, inTransaction: database.isTransaction }) },
+        options(inbox),
+      );
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      const { browser: owner } = await signUpAndBind(auth, { email });
+      const bound = await owner.getSession();
+      const plain = new Browser(auth);
+      expect((await plain.signIn(email)).status).toBe(200);
+      expect(await plain.status()).toBe("unbound");
+
+      const response = await settled(run({ owner, guest: new Browser(auth), email, inbox }));
+      expect(response.status).toBe(200);
+      expect(await plain.getSession()).toBeNull();
+      expect(events.filter(({ event }) => event.type === "released")).toEqual([
+        {
+          event: { type: "released", sessionId: bound!.session.id, userId: bound!.user.id },
+          inTransaction: false,
+        },
+      ]);
+    },
+  );
+
+  it("reports nothing when the transaction that deleted a bound session rolls back", async () => {
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { onEvent: (event) => void events.push(event) },
+      {
+        ...cheapPasswords,
+        // `/change-password` deletes the sessions, then writes the password, which fails.
+        databaseHooks: {
+          account: {
+            update: {
+              before: async () => {
+                throw new APIError("BAD_REQUEST", { message: "Password changes are paused." });
+              },
+            },
+          },
+        },
+      },
+    );
+    const { browser } = await signUpAndBind(auth);
+
+    const refused = await settled(
+      browser.post("/change-password", {
+        currentPassword: "correct-horse-battery",
+        newPassword: "another-horse-battery",
+        revokeOtherSessions: true,
+      }),
+    );
+    expect(refused.status).toBe(400);
+    expect(await browser.status()).toBe("bound");
+    expect(events.map(({ type }) => type)).toEqual(["registered"]);
+  });
+
+  it("keeps serving other users while a transaction deletes sessions", async () => {
+    let enter!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    // Listed before dbsc(), so its delete hook runs first, inside the transaction.
+    const signal: BetterAuthPlugin = {
+      id: "signal",
+      init: () => ({
+        options: { databaseHooks: { session: { delete: { before: async () => enter() } } } },
+      }),
+    };
+    const { auth } = await createTestAuth(
+      { onEvent: () => {} },
+      { ...cheapPasswords, plugins: [signal] },
+      { dbscLast: true },
+    );
+    const owner = new Browser(auth);
+    await owner.signUp();
+    const other = new Browser(auth);
+    await other.signUp();
+
+    const changed = owner.post("/change-password", {
+      currentPassword: "correct-horse-battery",
+      newPassword: "another-horse-battery",
+      revokeOtherSessions: true,
+    });
+    await settled(entered);
+    expect((await settled(other.getSession()))?.user).toBeDefined();
+    expect((await settled(changed)).status).toBe(200);
   });
 
   it("reports released with a null ctx when a session ends outside a request", async () => {
