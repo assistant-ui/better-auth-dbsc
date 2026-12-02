@@ -200,6 +200,22 @@ describe("verifyRegistrationProof", () => {
     await expect(verifyRegistrationProof(ok, input)).resolves.toBeTruthy();
     expect(await codeOf(verifyRegistrationProof(mixed, input))).toBe("AUDIENCE_MISMATCH");
   });
+
+  it("accepts an audience on any of several expected origins, and no other", async () => {
+    const device = await Device.create();
+    const ok = await device.registrationProof("c1", {
+      aud: ["https://app.example.com/a", "https://example.com/b"],
+    });
+    const sibling = await device.registrationProof("c1", {
+      aud: ["https://app.example.com/a", "https://www.example.com/b"],
+    });
+    const input = {
+      challenge: "c1",
+      expectedOrigin: ["https://app.example.com", "https://example.com"],
+    };
+    await expect(verifyRegistrationProof(ok, input)).resolves.toBeTruthy();
+    expect(await codeOf(verifyRegistrationProof(sibling, input))).toBe("AUDIENCE_MISMATCH");
+  });
 });
 
 describe("verifyRefreshProof", () => {

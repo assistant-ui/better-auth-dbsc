@@ -463,6 +463,157 @@ describe("refresh", () => {
   });
 });
 
+describe("proof audience and scope.origin", () => {
+  const APP = "https://app.example.com";
+  const SITE = "https://example.com";
+  const aud = (origin: string, endpoint: "register" | "refresh") =>
+    `${origin}/api/auth/dbsc/${endpoint}`;
+  const SECURE_BOUND_COOKIE = `__Secure-${BOUND_COOKIE}`;
+
+  /** A browser on `app.example.com`, signed up, before it registers. */
+  async function signUpOnApp(scope?: DbscOptions["scope"], extra: Partial<BetterAuthOptions> = {}) {
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { scope, onEvent: (event) => void events.push(event) },
+      { baseURL: APP, ...extra },
+    );
+    const browser = new Browser(auth, `${APP}/api/auth`);
+    const signUp = await browser.signUp();
+    expect(signUp.status).toBe(200);
+    return {
+      browser,
+      events,
+      device: await Device.create(),
+      registration: challengeFrom(signUp.headers.get("secure-session-registration")),
+    };
+  }
+
+  it("registers and refreshes on a subdomain with scope.includeSite and scope.origin on the site", async () => {
+    const { browser, events, device, registration } = await signUpOnApp({
+      origin: SITE,
+      includeSite: true,
+    });
+    const register = await browser.register(
+      await device.registrationProof(registration, { aud: aud(APP, "register") }),
+    );
+    const config = await register.json();
+    expect(register.status, JSON.stringify(config)).toBe(200);
+    // The browser takes include_site only when the scope origin's host is the site (DBSC §8.9
+    // step 11.1), and resolves refresh_url against the registration endpoint (step 8).
+    expect(config.scope).toMatchObject({ origin: SITE, include_site: true });
+    expect(new URL(config.refresh_url, aud(APP, "register")).href).toBe(aud(APP, "refresh"));
+    expect(await browser.status()).toBe("bound");
+
+    browser.cookies.delete(SECURE_BOUND_COOKIE);
+    const challenged = await browser.refresh();
+    expect(challenged.status).toBe(403);
+    const refresh = await browser.refresh(
+      await device.refreshProof(challengeFrom(challenged.headers.get("secure-session-challenge")), {
+        aud: aud(APP, "refresh"),
+      }),
+    );
+    expect(refresh.status).toBe(200);
+    expect((await refresh.json()).scope).toMatchObject({ origin: SITE, include_site: true });
+    expect(await browser.status()).toBe("bound");
+    expect(events.map(({ type }) => type)).toEqual([
+      "registered",
+      "refresh_challenged",
+      "refreshed",
+    ]);
+  });
+
+  it("checks proofs against baseURL's origin alone by default", async () => {
+    const { browser, events, device, registration } = await signUpOnApp();
+    const toSite = await browser.register(
+      await device.registrationProof(registration, { aud: aud(SITE, "register") }),
+    );
+    expect(toSite.status).toBe(400);
+    const register = await browser.register(
+      await device.registrationProof(registration, { aud: aud(APP, "register") }),
+    );
+    expect(register.status).toBe(200);
+    expect((await register.json()).scope).toMatchObject({ origin: APP, include_site: false });
+
+    const challenge = challengeFrom(register.headers.get("secure-session-challenge"));
+    browser.cookies.delete(SECURE_BOUND_COOKIE);
+    const rejected = await browser.refresh(
+      await device.refreshProof(challenge, { aud: aud(SITE, "refresh") }),
+    );
+    expect(rejected.status).toBe(403);
+    const refresh = await browser.refresh(
+      await device.refreshProof(challengeFrom(rejected.headers.get("secure-session-challenge")), {
+        aud: aud(APP, "refresh"),
+      }),
+    );
+    expect(refresh.status).toBe(200);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "registration_refused", reason: "invalid_proof" }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "proof_rejected", reason: "AUDIENCE_MISMATCH" }),
+    );
+  });
+
+  it("keeps accepting proofs on scope.origin when baseURL is an address the browser never calls", async () => {
+    // A proxy serves https://app.example.com from an app configured as http://localhost:3000.
+    const { browser, device, registration } = await signUpOnApp(
+      { origin: APP },
+      { baseURL: ORIGIN, trustedOrigins: [APP] },
+    );
+    const register = await browser.register(
+      await device.registrationProof(registration, { aud: aud(APP, "register") }),
+    );
+    expect(register.status).toBe(200);
+    expect((await register.json()).scope).toMatchObject({ origin: APP });
+    const challenge = challengeFrom(register.headers.get("secure-session-challenge"));
+    browser.cookies.delete(BOUND_COOKIE);
+    const refresh = await browser.refresh(
+      await device.refreshProof(challenge, { aud: aud(APP, "refresh") }),
+    );
+    expect(refresh.status).toBe(200);
+  });
+
+  it("refuses a proof addressed to any other origin when scope.origin is set", async () => {
+    const { browser, events, device, registration } = await signUpOnApp({
+      origin: SITE,
+      includeSite: true,
+    });
+    for (const origin of ["https://evil.example", "https://www.example.com"]) {
+      const refused = await browser.register(
+        await device.registrationProof(registration, { aud: aud(origin, "register") }),
+      );
+      expect(refused.status).toBe(400);
+      expect((await refused.json()).code).toBe("DBSC_INVALID_PROOF");
+    }
+    const register = await browser.register(
+      await device.registrationProof(registration, { aud: aud(APP, "register") }),
+    );
+    expect(register.status).toBe(200);
+
+    const challenge = challengeFrom(register.headers.get("secure-session-challenge"));
+    browser.cookies.delete(SECURE_BOUND_COOKIE);
+    for (const origin of ["https://evil.example", "https://www.example.com"]) {
+      const rejected = await browser.refresh(
+        await device.refreshProof(challenge, { aud: aud(origin, "refresh") }),
+      );
+      expect(rejected.status).toBe(403);
+    }
+    expect(browser.cookies.has(SECURE_BOUND_COOKIE)).toBe(false);
+    expect(
+      events.flatMap((event) =>
+        event.type === "registration_refused" || event.type === "proof_rejected"
+          ? [[event.type, event.reason]]
+          : [],
+      ),
+    ).toEqual([
+      ["registration_refused", "invalid_proof"],
+      ["registration_refused", "invalid_proof"],
+      ["proof_rejected", "AUDIENCE_MISMATCH"],
+      ["proof_rejected", "AUDIENCE_MISMATCH"],
+    ]);
+  });
+});
+
 describe("enforcement", () => {
   it("leaves sessions alone in browsers without DBSC", async () => {
     const { auth } = await createTestAuth();

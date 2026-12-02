@@ -157,11 +157,17 @@ export interface DbscOptions {
   challengeExpiresIn?: number;
   /** The DBSC session scope sent to the browser. */
   scope?: {
-    /** Defaults to the origin of Better Auth's `baseURL`. */
+    /**
+     * The origin the DBSC session covers. A proof's `aud` may name it or the origin of
+     * `baseURL`, where the browser sends the proof. Defaults to the origin of Better Auth's
+     * `baseURL`.
+     */
     origin?: string;
     /**
-     * Cover every subdomain of the site, not only the origin. On a subdomain the browser
-     * first checks `/.well-known/device-bound-sessions` on the site.
+     * Cover every subdomain of the site, not only the origin. The browser accepts this only
+     * when `origin` is the site itself, so on `app.example.com` set `origin` to
+     * `https://example.com`. On a subdomain the browser first checks
+     * `/.well-known/device-bound-sessions` on the site.
      * @default false
      */
     includeSite?: boolean;
@@ -969,6 +975,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     return config.scope.origin ?? new URL(ctx.context.baseURL).origin;
   }
 
+  /**
+   * Origins a proof's `aud` may name: `baseURL`'s, where the browser sends the proof, and
+   * `scope.origin` when set. They differ with `scope.includeSite` on a subdomain, where
+   * `scope.origin` is the site, and when `baseURL` is an address the browser never calls.
+   */
+  function audienceOrigins(ctx: HookContext): string[] {
+    const endpoint = new URL(ctx.context.baseURL).origin;
+    const scope = appOrigin(ctx);
+    return scope === endpoint ? [endpoint] : [endpoint, scope];
+  }
+
   /** Paths the gate covers, whether enforcement is on or only observing. */
   const gated = (path: string | undefined) =>
     path !== DBSC_REGISTER_PATH &&
@@ -1143,7 +1160,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             verified = await verifyRegistrationProof(proof, {
               challenge: jti,
               algorithms: config.algorithms,
-              expectedOrigin: appOrigin(ctx),
+              expectedOrigin: audienceOrigins(ctx),
             });
           } catch (error) {
             // The `DbscError` is the cause, so its code reaches logs without leaking to the browser.
@@ -1243,7 +1260,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               await verifyRefreshProof(proof!, {
                 publicKey: binding.publicKey,
                 challenge: jti!,
-                expectedOrigin: appOrigin(ctx),
+                expectedOrigin: audienceOrigins(ctx),
               });
               return null;
             } catch (error) {
