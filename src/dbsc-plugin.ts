@@ -1,6 +1,7 @@
 import type { BetterAuthPlugin, InferOptionSchema, Session } from "better-auth";
 import { BASE_ERROR_CODES, BetterAuthError } from "better-auth";
 import { APIError, createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
+import { parseSetCookieHeader } from "better-auth/cookies";
 import { mergeSchema } from "better-auth/db";
 import {
   DBSC_TERMINATE,
@@ -1372,6 +1373,9 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             // `newSession` is also set when the request refreshes its own session or sets one
             // it did not create. Only a session created in this request is offered DBSC.
             if (!createdSessions.get(ctx.context)?.has(issued.session.token)) return;
+            // DBSC binds a cookie, so a session handed out as a token is not offered.
+            // `deviceAuthorization()`'s poll creates one that a copied cookie approved.
+            if (!setsSessionCookie(ctx, issued.session.token)) return;
             if (!(await config.enabled())) return;
             // `admin()` marks an impersonation session with the admin's user id. The browser
             // keeps one DBSC session per site and identifier, so registering it would replace
@@ -1452,6 +1456,17 @@ async function readSessionToken(ctx: HookContext): Promise<string | null> {
     ctx.context.secret,
   );
   return typeof token === "string" && token ? token : null;
+}
+
+/** Whether the response sets the session cookie to `token`, read the way `bearer()` reads it. */
+function setsSessionCookie(ctx: HookContext, token: string): boolean {
+  const setCookie = ctx.context.responseHeaders?.get("set-cookie");
+  if (!setCookie) return false;
+  const cookie = parseSetCookieHeader(setCookie).get(ctx.context.authCookies.sessionToken.name);
+  if (!cookie || cookie["max-age"] === 0) return false;
+  // A signed value is `<token>.<signature>`, and a base64 signature has no `.`.
+  const dot = cookie.value.lastIndexOf(".");
+  return dot > 0 && cookie.value.slice(0, dot) === token;
 }
 
 /**
