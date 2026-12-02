@@ -2313,6 +2313,9 @@ describe("freshProof unbound policies", () => {
     );
     const plain = new Browser(auth);
     await plain.signUp();
+    // Better Auth stamps `createdAt` with real time, not this clock, which stopped before
+    // sign-up. Start the clock there so a slow sign-up can't keep the session fresh.
+    clock.ms = new Date((await plain.getSession())!.session.createdAt as string).getTime();
     expect((await plain.post("/update-user", { name: "x" })).status).toBe(200);
     clock.advance(61);
     const stale = await plain.post("/update-user", { name: "x" });
