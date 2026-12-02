@@ -2663,6 +2663,51 @@ describe("enabled", () => {
 });
 
 describe("store", () => {
+  it("binds with dates MySQL's timestamp column accepts", async () => {
+    // Better Auth makes a date a `timestamp(3)` on MySQL, which starts one second after
+    // the epoch. Strict mode refuses anything earlier, and registration fails with it.
+    const { auth, database } = await createTestAuth();
+    await signUpAndBind(auth);
+    const row = database
+      .prepare('select "lastRefreshAt", "lastFreshProofAt", "createdAt" from "dbscSession"')
+      .get() as Record<string, string>;
+    const earliest = Date.parse("1970-01-01T00:00:01Z");
+    expect(Object.entries(row).filter(([, value]) => Date.parse(value) < earliest)).toEqual([]);
+  });
+
+  it.each([
+    ["as bind writes it", null],
+    ["still holding the epoch an earlier version wrote", "1970-01-01T00:00:00.000Z"],
+  ])("spends each proof once on a binding %s", async (_, spentAt) => {
+    const { auth, database, clock } = await createTestAuth({
+      freshProof: { paths: ["/update-user"] },
+    });
+    const { browser, device, register } = await signUpAndBind(auth);
+    if (spentAt) {
+      database
+        .prepare('update "dbscSession" set "lastRefreshAt" = ?, "lastFreshProofAt" = ?')
+        .run(spentAt, spentAt);
+    }
+
+    // A refresh proof is spent once, and an older challenge is refused after a newer one.
+    const older = challengeFrom(register.headers.get("secure-session-challenge"));
+    clock.advance(1);
+    const newer = challengeFrom((await browser.refresh()).headers.get("secure-session-challenge"));
+    const proof = await device.refreshProof(newer);
+    expect((await browser.refresh(proof)).status).toBe(200);
+    expect((await browser.refresh(proof)).status).toBe(403);
+    expect((await browser.refresh(await device.refreshProof(older))).status).toBe(403);
+
+    // A fresh proof is answered once, and a copy of the answered challenge is refused.
+    clock.advance(1);
+    expect((await browser.post("/update-user", { name: "x" })).status).toBe(403);
+    const freshProof = browser.cookies.get(FRESH_PROOF_COOKIE)!;
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    expect((await browser.post("/update-user", { name: "y" })).status).toBe(200);
+    browser.cookies.set(FRESH_PROOF_COOKIE, freshProof);
+    expect((await browser.post("/update-user", { name: "z" })).status).toBe(403);
+  });
+
   it("keeps bindings wherever the store puts them", async () => {
     const store = createMemoryDbscStore();
     const { auth, database } = await createTestAuth({ store });
