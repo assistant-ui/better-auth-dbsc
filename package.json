@@ -69,7 +69,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
-    "better-auth": "1.7.27",
+    "better-auth": "1.7.29",
     "bumpp": "12.3.0",
     "oxfmt": "^0.80.0",
     "oxlint": "^1.95.0",
