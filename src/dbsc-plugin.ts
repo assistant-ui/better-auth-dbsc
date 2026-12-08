@@ -230,12 +230,15 @@ export interface DbscOptions {
   };
   /**
    * Rate limit for the register and refresh endpoints, per session: `max` requests to each
-   * in every `window` seconds. A request counts once its challenge checks out, before its
-   * proof's signature is verified, so only a client holding the session's cookie and a
-   * challenge issued for it can use up the session's budget. Over it, the request gets
-   * `429 DBSC_RATE_LIMITED` with `X-Retry-After`. Counts are kept in Better Auth's
-   * rate-limit storage, and the limit applies while Better Auth's limiter is on, which is
-   * in production by default. Better Auth's per-address limit doesn't apply to these paths.
+   * in every `window` seconds, in each of two budgets. A request whose challenge was issued
+   * for the session counts once that checks out, before its proof's signature is verified.
+   * Any other request that reaches a live session, such as a refresh without a proof, counts
+   * against a budget of its own as soon as its session is read, so it never spends what the
+   * browser's proofs need. Only a client holding the session's cookie can use up either.
+   * Over one, the request gets `429 DBSC_RATE_LIMITED` with `X-Retry-After` and no event.
+   * Counts are kept in Better Auth's rate-limit storage, and the limit applies while Better
+   * Auth's limiter is on, which is in production by default. Better Auth's per-address limit
+   * doesn't apply to these paths.
    */
   rateLimit?: {
     /** @default true */
@@ -600,15 +603,23 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   const consumeRateLimit = createRateLimiter();
 
   /**
-   * Counts a register or refresh request against its session's budget, once the request's
-   * challenge checks out and before its proof's signature is verified. Over the budget, a
-   * 429: the challenge stays unspent and the binding untouched.
+   * Counts a register or refresh request against one of its session's two budgets. A request
+   * whose challenge was issued for the session counts once that checks out, before its
+   * proof's signature is verified. Any other request that reaches a live session counts
+   * against a budget of its own as soon as the session is read, so it can't spend what the
+   * browser's proofs need. Over either, a 429 and no event: the challenge stays unspent and
+   * the binding untouched.
    */
-  async function limitSession(ctx: HookContext, path: string, session: Session) {
+  async function limitSession(
+    ctx: HookContext,
+    path: string,
+    session: Session,
+    budget: "challenged" | "unchallenged",
+  ) {
     if (!config.rateLimit.enabled || !ctx.context.rateLimit.enabled) return;
     const retryAfter = await consumeRateLimit(
       ctx.context,
-      `dbsc:${session.id}|${path}`,
+      `dbsc:${session.id}|${path}${budget === "unchallenged" ? "|unchallenged" : ""}`,
       config.rateLimit,
       config.now(),
     );
@@ -965,9 +976,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * first copy first: that copy's session. While an admin impersonates someone, that cookie
    * holds the impersonation session, which is never offered DBSC, and the browser still
    * refreshes the admin's own, kept in `admin_session`. Either way the proof must come from
-   * that session's key. Two reads for each copy, as the gate makes.
+   * that session's key. Two reads for each copy, as the gate makes. `onLive` runs once, with
+   * the first live session, before its binding is read.
    */
-  async function refreshTargets(ctx: HookContext) {
+  async function refreshTargets(ctx: HookContext, onLive: (session: Session) => Promise<void>) {
     const live = async (token: string | null | undefined) => {
       const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
       return found && new Date(found.session.expiresAt).getTime() > config.now() ? found : null;
@@ -982,6 +994,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     for (const token of await sessionCookieTokens(ctx)) {
       const found = await live(token);
       if (!found) continue;
+      if (!anyLive) await onLive(found.session);
       anyLive = true;
       const binding = await store.find(found.session.id);
       if (binding) {
@@ -1233,9 +1246,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             return refusal;
           };
           if (!jti || !challenge) {
+            await limitSession(ctx, DBSC_REGISTER_PATH, found.session, "unchallenged");
             throw await refused("invalid_challenge", DBSC_ERROR_CODES.DBSC_INVALID_CHALLENGE);
           }
-          await limitSession(ctx, DBSC_REGISTER_PATH, found.session);
+          await limitSession(ctx, DBSC_REGISTER_PATH, found.session, "challenged");
 
           let verified;
           try {
@@ -1323,11 +1337,9 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           if (parseSfString(claimedId) !== config.advanced.sessionIdentifier)
             return terminate(ctx, "other_identifier");
 
-          const targets = await refreshTargets(ctx);
-          if (typeof targets === "string") return terminate(ctx, targets);
           const proof = parseProofHeader(readDbscHeader(ctx.headers!, "response"));
           const jti = proof && readUnverifiedChallenge(proof);
-          const challengeFor = ({ token }: RefreshTarget) =>
+          const challengeFor = ({ token }: { token: string }) =>
             readDbscChallenge({
               secret: ctx.context.secret,
               purpose: "refresh",
@@ -1336,6 +1348,26 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               nowMs: config.now(),
               ttlSeconds: config.challengeExpiresIn,
             });
+          // A request whose proof names no challenge issued for a session token it carries (the
+          // admin's own while impersonating included) counts against its first live session's
+          // budget for requests without one, before that session's binding is read: MAC checks
+          // only. A challenge issued for a token whose session isn't refreshed here counts the
+          // same, once that's known.
+          const carriedTokens = jti
+            ? [...(await sessionCookieTokens(ctx)), (await readAdminSession(ctx))?.token]
+            : [];
+          let carried = false;
+          for (const token of carriedTokens)
+            if (token && (await challengeFor({ token }))) carried = true;
+          let first = null as Session | null;
+          const targets = await refreshTargets(ctx, async (session) => {
+            first = session;
+            if (!carried) await limitSession(ctx, DBSC_REFRESH_PATH, session, "unchallenged");
+          });
+          if (typeof targets === "string") {
+            if (carried && first) await limitSession(ctx, DBSC_REFRESH_PATH, first, "unchallenged");
+            return terminate(ctx, targets);
+          }
           /** `null` when the target's bound key signed the proof, else why not. */
           const rejection = async ({ binding }: RefreshTarget) => {
             try {
@@ -1367,7 +1399,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
               break;
             }
           }
-          if (challenge) await limitSession(ctx, DBSC_REFRESH_PATH, target.found.session);
+          if (challenge)
+            await limitSession(ctx, DBSC_REFRESH_PATH, target.found.session, "challenged");
+          else if (carried && first)
+            await limitSession(ctx, DBSC_REFRESH_PATH, first, "unchallenged");
           let rejected = challenge ? await rejection(target) : null;
           if (jti && targets.length > 1 && (!challenge || rejected !== null)) {
             for (const other of targets) {
