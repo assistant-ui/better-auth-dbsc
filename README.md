@@ -227,7 +227,7 @@ dbsc({
 });
 ```
 
-With `twoFactor()`, list `/two-factor/enable` and `/two-factor/disable` too. Each replaces a bound session with one that's offered DBSC, so someone holding both cookies inside the bound-cookie window could bind the replacement to their own key and sign the owner out.
+With `twoFactor()`, list `/two-factor/enable`, `/two-factor/disable`, and `/two-factor/verify-totp` too. Each can replace a bound session with one that's offered DBSC, `/two-factor/verify-totp` when it finishes a TOTP enrollment, so someone holding both cookies inside the bound-cookie window could bind the replacement to their own key and sign the owner out. A sign-in's second factor carries no session, so it still passes without a proof.
 
 On a bound session, the first attempt is refused with `403 DBSC_FRESH_PROOF_REQUIRED` and its bound cookie removed. The refusal comes before the endpoint runs, so nothing has changed yet. [`dbscClient()`](#client) sends the call once more. The browser sees the bound cookie gone, holds the request, refreshes with its key, and then sends it, and that retry passes once. A copied cookie can't answer, however fresh it is: the refresh writes the challenge's nonce into the new bound cookie, and only a cookie that names the challenge answers it. No clocks are compared, so instances whose clocks differ can't make an old cookie look newer. A thief's retry is refused like the first attempt.
 
