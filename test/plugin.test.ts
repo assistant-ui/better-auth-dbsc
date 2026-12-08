@@ -1278,21 +1278,48 @@ describe("which sessions are offered DBSC", () => {
     },
   );
 
-  // `anonymous()` deletes the anonymous user and its session in its after hook.
-  it.each([false, true])(
-    "offers DBSC when an anonymous user signs up, dbscLast: %s",
-    async (dbscLast) => {
-      const { auth } = await createTestAuth({}, { plugins: [anonymous()] }, { dbscLast });
-      const browser = new Browser(auth);
-      await browser.post("/sign-in/anonymous", {}); // offered, but not registered
+  // `anonymous()` deletes the anonymous user and its session in its after hook. Listed
+  // before dbsc(), it refuses to start: see the next test.
+  it("offers DBSC when an anonymous user signs up", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [anonymous()] });
+    const browser = new Browser(auth);
+    await browser.post("/sign-in/anonymous", {}); // offered, but not registered
 
-      const signUp = await browser.signUp();
-      expect(signUp.status).toBe(200);
-      await bindFrom(browser, signUp);
-      expect(await browser.status()).toBe("bound");
-      expect((await browser.getSession())?.user.isAnonymous).toBe(false);
-    },
-  );
+    const signUp = await browser.signUp();
+    expect(signUp.status).toBe(200);
+    await bindFrom(browser, signUp);
+    expect(await browser.status()).toBe("bound");
+    expect((await browser.getSession())?.user.isAnonymous).toBe(false);
+  });
+
+  // `anonymous()`'s before hook keeps the session it read for a later request, so it has to
+  // run after the check.
+  it("refuses to start when anonymous() is listed before dbsc()", async () => {
+    const first = await createTestAuth({}, { plugins: [anonymous()] }, { dbscLast: true });
+    await expect(first.auth.$context).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: List dbsc() before anonymous() in \`plugins\`: anonymous()'s hook reads the session before dbsc() checks the bound cookie and keeps what it read for a later request, so a copied session cookie could get past the check.]`,
+    );
+    const between = await createTestAuth(
+      {},
+      { plugins: [anonymous(), multiSession()] },
+      { dbscLast: true },
+    );
+    await expect(between.auth.$context).rejects.toThrow(/List dbsc\(\) before anonymous\(\)/);
+  });
+
+  it("starts with dbsc() listed before anonymous()", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [anonymous()] });
+    await expect(auth.$context).resolves.toBeDefined();
+    // Other plugins can still come before dbsc().
+    const withOthers = betterAuth({
+      baseURL: ORIGIN,
+      secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+      database: new DatabaseSync(":memory:"),
+      logger: { disabled: true },
+      plugins: [multiSession(), dbsc(), anonymous()],
+    });
+    await expect(withOthers.$context).resolves.toBeDefined();
+  });
 
   /**
    * A user who signs in by magic link has no password, so with `allowPasswordless` whoever
