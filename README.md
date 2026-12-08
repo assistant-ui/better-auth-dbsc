@@ -143,7 +143,7 @@ npx @better-auth/cli generate   # or: npx @better-auth/cli migrate
 
 The SQLite output is checked in at [`migrations/sqlite/0001_dbsc_session.sql`](migrations/sqlite/0001_dbsc_session.sql) and regenerated with `pnpm generate:migrations`. Rename the model or its fields with `schema`, for example `dbsc({ schema: { dbscSession: { modelName: "dbsc_session" } } })`.
 
-To keep bindings somewhere else, such as Redis, KV, or an existing table, pass a [`store`](#store). `dbsc()` then declares no table.
+To keep bindings somewhere else, such as Redis, KV, or an existing table, pass a [`store`](#store). `dbsc()` then declares no table, and refuses `schema`: rename the table where it's declared, as [Store](#store) shows.
 
 ## Options
 
@@ -204,7 +204,7 @@ BetterAuthError: Invalid dbsc() options:
 | `shouldRegister` | Decides per sign-in whether to offer DBSC, for example only for some users. It runs only for a session the request created, not one it refreshed or switched to. Return `false` to skip. |
 | `now` | The clock in milliseconds, for tests. |
 | `store` | A `DbscStore`, or `(ctx) => DbscStore`, to keep bindings outside the default table. See [Store](#store). |
-| `schema` | Renames the default store's `dbscSession` model or its fields. |
+| `schema` | Renames the default store's `dbscSession` model or its fields. Refused next to `store`, which gets no table: rename the table where it's declared, as [Store](#store) shows. |
 | `advanced.sessionIdentifier` | The browser keys DBSC sessions by site and this value. One value per app means a new sign-in replaces the old DBSC session instead of adding another. Give apps that share a site different values. |
 | `advanced.allowedRefreshInitiators` | Hosts whose links and redirects may trigger a refresh, besides the session's own origin (or its site, with `scope.includeSite`). Browsers compare each entry to the requesting page's host: `*` matches any host, `*.example.com` matches subdomains of `example.com` but not `example.com` itself, and any other entry must equal the host, lowercase, with no scheme, port, or path. Write `idp.example.com`, not `https://idp.example.com`. An entry no host can match makes `dbsc()` refuse to start, with the corrected form in the error. `["*"]` lets a user coming back from an OAuth provider arrive signed in. `[]` adds no hosts. |
 | `advanced.headers` | `"standard"` sends `Secure-Session-*`, from the W3C draft and shipping Chrome. `"legacy"` sends `Sec-Session-*`, from the origin trial. `"both"` sends both. Request headers are always read under both names. |
@@ -430,7 +430,7 @@ With `onEvent` set, `find` can run inside a Better Auth transaction. The session
 
 If sessions live only in `secondaryStorage`, the default store refuses to start, because its rows reference `session.id`. Set `session.storeSessionInDatabase: true` or pass a `store`.
 
-Without `database`, the default store refuses to start too. Better Auth then keeps its tables in the memory of each process, so a session bound on one instance would count as unbound on the others, which would accept a copy of its session cookie. Set `database`, or pass a `store` that every instance shares.
+Without `database`, the default store refuses to start too. Better Auth then keeps its tables in the memory of each process, so a session bound on one instance would count as unbound on the others, which would accept a copy of its session cookie. Set `database`, or pass a `store` with its own backend that every instance shares, such as Redis.
 
 With a custom `store`, `dbsc()` declares no `dbscSession` table, so migrations don't create one and nothing references `session`. A table an earlier migration created stays, because Better Auth's migrate never drops one. A store that keeps using that table, such as one built on `createAdapterDbscStore`, has to declare it, because Better Auth's adapter only reads models a plugin declares. Without that, every request that carries a session fails with `Model "dbscSession" not found in schema`:
 
@@ -441,6 +441,28 @@ plugins: [dbsc({ store }), { id: "dbsc-session-table", schema: structuredClone(d
 ```
 
 Pass a copy, not `dbscSchema` itself: Better Auth 1.7.0 writes into the schema a plugin gives it, such as the resolved name of a renamed `session` model, and every other user of `dbscSchema` in the process would see the change.
+
+To rename that table or its fields, rename them where it's declared. `dbsc()` refuses `schema` next to `store`, because it declares no table to rename. On 0.3.0 it declared the renamed table for any store, so an app that passed both keeps its table, and the bindings in it, this way:
+
+```ts
+const table = structuredClone(dbscSchema).dbscSession;
+
+plugins: [
+  dbsc({ store }),
+  {
+    id: "dbsc-session-table",
+    schema: {
+      dbscSession: {
+        ...table,
+        modelName: "dbsc_session",
+        fields: { ...table.fields, sessionId: { ...table.fields.sessionId, fieldName: "session_id" } },
+      },
+    },
+  },
+],
+```
+
+Without `database`, such a store has the default store's problem: Better Auth keeps the declared table in the memory of each process. So `dbsc()` with a custom `store` refuses to start without `database` when any plugin declares the `dbscSession` model, renamed or not. Set `database`, or keep bindings in a store with its own backend, such as Redis, and stop declaring the table.
 
 ## Client
 

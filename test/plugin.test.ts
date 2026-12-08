@@ -43,9 +43,11 @@ import {
   DBSC_ERROR_CODES,
   dbscSchema,
   resolveDbscOptions,
+  type DbscBinding,
   type DbscCarrier,
   type DbscEvent,
   type DbscOptions,
+  type DbscStore,
   type DbscStoreAdapter,
 } from "../src/index.ts";
 import {
@@ -3111,6 +3113,149 @@ describe("store", () => {
     expect(bound.register.status).toBe(200);
     expect(await bound.browser.status()).toBe("bound");
   });
+
+  // A store built on Better Auth's adapter reads the table another plugin declares. Without
+  // `database`, Better Auth keeps that table in the memory of each process, as it would the
+  // default store's, so a copy of a session cookie bound on one instance would work on another.
+  it("refuses to start a store on a declared dbscSession table without a database, renamed or not", async () => {
+    const shared = memorySecondaryStorage();
+    const store = (ctx: { adapter: unknown }) =>
+      createAdapterDbscStore(ctx.adapter as DbscStoreAdapter);
+    const table = structuredClone(dbscSchema).dbscSession;
+    await expect(
+      sharingSessions(shared, [
+        dbsc({ store }),
+        { id: "dbsc-session-table", schema: { dbscSession: table } },
+      ]).$context,
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: dbsc() has a custom \`store\`, and the \`dbsc-session-table\` plugin declares the \`dbscSession\` model, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A store that reads it through Better Auth's adapter, such as one built on \`createAdapterDbscStore\`, would count a session bound on one instance as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or keep bindings in a store with its own backend that every instance shares, such as Redis, and stop declaring the table.]`,
+    );
+    // Matched by its key, so a table renamed with `modelName` is caught too.
+    const renamed = { dbscSession: { ...table, modelName: "dbsc_session" } };
+    await expect(
+      sharingSessions(shared, [dbsc({ store }), { id: "renamed-table", schema: renamed }]).$context,
+    ).rejects.toThrow(/`renamed-table` plugin declares the `dbscSession` model/);
+    // Without `secondaryStorage` too, it's stateless, and gets that refusal first.
+    await expect(
+      sharingSessions(undefined, [dbsc({ store }), { id: "dbsc-session-table", schema: renamed }])
+        .$context,
+    ).rejects.toThrow(/no `database` or `secondaryStorage`/);
+  });
+
+  it("starts without a database on a store with its own backend, and with a declared table on a memory adapter passed as the database", async () => {
+    const shared = memorySecondaryStorage();
+    // Each instance builds its own store over a key-value store they share, as with Redis.
+    const kv = new Map<string, string>();
+    const instance = () =>
+      sharingSessions(shared, [dbsc({ store: () => kvStore(kv) }), anonymous()]);
+    const first = instance();
+    const second = instance();
+    // `signUpAndBind` and `Browser` are typed for the options `createTestAuth` passes.
+    const { browser, register } = await signUpAndBind(first as never);
+    expect(register.status).toBe(200);
+    const copy = new Browser(second as never);
+    for (const [name, value] of browser.cookies) copy.cookies.set(name, value);
+    copy.cookies.delete(BOUND_COOKIE);
+    expect(await copy.getSession()).toBeNull();
+    await expect(
+      sharingSessions(shared, [dbsc({ store: createMemoryDbscStore() }), anonymous()]).$context,
+    ).resolves.toBeDefined();
+
+    // Passed on purpose, it is the database, so a store on a table it declares starts too.
+    const onMemory = sharingSessions(
+      shared,
+      [
+        dbsc({
+          store: (ctx) => createAdapterDbscStore(ctx.adapter as unknown as DbscStoreAdapter),
+        }),
+        { id: "dbsc-session-table", schema: structuredClone(dbscSchema) },
+      ],
+      {
+        database: memoryAdapter({
+          user: [],
+          session: [],
+          account: [],
+          verification: [],
+          dbscSession: [],
+        }),
+      },
+    );
+    const bound = await signUpAndBind(onMemory as never);
+    expect(bound.register.status).toBe(200);
+    expect(await bound.browser.status()).toBe("bound");
+  });
+
+  // dbsc() declares no table for a custom store, so `schema` there renamed nothing. An app on
+  // 0.3.0, which declared the renamed table for any store, would migrate a new, empty
+  // `dbscSession` table after upgrading, and every binding made before would read as plain.
+  it("refuses `schema` next to a custom store, and says where the rename goes", () => {
+    const schema = { dbscSession: { modelName: "dbsc_session" } };
+    expect(() => dbsc({ store: createMemoryDbscStore(), schema }))
+      .toThrowErrorMatchingInlineSnapshot(`
+      [BetterAuthError: Invalid dbsc() options:
+        - \`schema\` is set next to \`store\`, but dbsc() declares no table for a custom store, so the rename would be dropped and a store that reads the table through Better Auth's adapter would get a new, empty \`dbscSession\` table. Rename it in the plugin that declares the table, such as \`{ id: "dbsc-session-table", schema: { dbscSession: { ...structuredClone(dbscSchema).dbscSession, modelName: "dbsc_session" } } }\`, as the README's Store section shows, or remove \`schema\`.]
+    `);
+    expect(() => dbsc({ store: () => createMemoryDbscStore(), schema })).toThrow(
+      "`schema` is set next to `store`",
+    );
+    // It renames the default store's table, as before.
+    expect(() => dbsc({ schema })).not.toThrow();
+  });
+
+  it("keeps bindings in a table renamed where it's declared, as the README shows for a custom store", async () => {
+    const store = (ctx: { adapter: unknown }) =>
+      createAdapterDbscStore(ctx.adapter as DbscStoreAdapter);
+    // What dbsc() declared for a custom store with `schema` on 0.3.0, and for the default one now.
+    const before = await createTestAuth({
+      schema: { dbscSession: { modelName: "dbsc_session", fields: { sessionId: "session_id" } } },
+    });
+    const earlier = await signUpAndBind(before.auth);
+
+    // The README's recipe.
+    const table = structuredClone(dbscSchema).dbscSession;
+    const options = {
+      baseURL: ORIGIN,
+      secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+      database: before.database,
+      emailAndPassword: { enabled: true },
+      advanced: { disableOriginCheck: false },
+      logger: { disabled: true },
+      plugins: [
+        dbsc({ store }),
+        {
+          id: "dbsc-session-table",
+          schema: {
+            dbscSession: {
+              ...table,
+              modelName: "dbsc_session",
+              fields: {
+                ...table.fields,
+                sessionId: { ...table.fields.sessionId, fieldName: "session_id" },
+              },
+            },
+          },
+        },
+      ],
+    } satisfies BetterAuthOptions;
+    await (await getMigrations(options)).runMigrations();
+    const auth = betterAuth(options);
+    expect(tableNames(before.database)).not.toContain("dbscSession");
+
+    const { browser, device } = await signUpAndBind(auth as never);
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    const rows = before.database
+      .prepare('select "session_id", "proofCount" from "dbsc_session"')
+      .all() as { proofCount: number }[];
+    expect(rows.map(({ proofCount }) => proofCount).sort()).toEqual([0, 1]);
+
+    // A binding made before still needs its bound cookie, and its key still refreshes it.
+    const copy = new Browser(auth as never);
+    for (const [name, value] of earlier.browser.cookies) copy.cookies.set(name, value);
+    copy.cookies.delete(BOUND_COOKIE);
+    expect(await copy.getSession()).toBeNull();
+    expect((await refreshLikeChrome(copy, earlier.device)).status).toBe(200);
+    expect(await copy.getSession()).not.toBeNull();
+  });
 });
 
 /**
@@ -3119,7 +3264,7 @@ describe("store", () => {
  */
 function sharingSessions(
   secondaryStorage: BetterAuthOptions["secondaryStorage"],
-  plugin: BetterAuthPlugin,
+  plugins: BetterAuthPlugin | BetterAuthPlugin[],
   extra: Partial<BetterAuthOptions> = {},
 ) {
   return betterAuth({
@@ -3130,9 +3275,35 @@ function sharingSessions(
     emailAndPassword: { enabled: true },
     advanced: { disableOriginCheck: false },
     logger: { disabled: true },
-    plugins: [plugin],
+    plugins: [plugins].flat(),
     ...extra,
   });
+}
+
+/** A store with its own backend: bindings as JSON in a key-value store, as with Redis. Not atomic. */
+function kvStore(kv: Map<string, string>): DbscStore {
+  return {
+    async find(sessionId) {
+      const value = kv.get(`dbsc:${sessionId}`);
+      return value ? (JSON.parse(value) as DbscBinding) : null;
+    },
+    async bind(binding) {
+      if (kv.has(`dbsc:${binding.sessionId}`)) return false;
+      kv.set(`dbsc:${binding.sessionId}`, JSON.stringify(binding));
+      return true;
+    },
+    async spend(sessionId, kind, issuedAtMs) {
+      const key = `dbsc-spent:${kind}:${sessionId}`;
+      if (!kv.has(`dbsc:${sessionId}`) || Number(kv.get(key) ?? -1) >= issuedAtMs) return false;
+      kv.set(key, String(issuedAtMs));
+      return true;
+    },
+    async delete(sessionId) {
+      kv.delete(`dbsc:${sessionId}`);
+      kv.delete(`dbsc-spent:refresh:${sessionId}`);
+      kv.delete(`dbsc-spent:fresh-proof:${sessionId}`);
+    },
+  };
 }
 
 /** Better Auth's `secondaryStorage`, in process memory. */

@@ -37,6 +37,7 @@ import {
 } from "./core/token.ts";
 import {
   createAdapterDbscStore,
+  DBSC_MODEL,
   dbscSchema,
   type DbscBinding,
   type DbscStore,
@@ -267,10 +268,13 @@ export interface DbscOptions {
    * Where bindings live. Defaults to a `dbscSession` table through Better Auth's adapter,
    * which needs `database`. Pass a store, or a function that builds one from Better Auth's
    * context. With a store, dbsc() declares no table. Without `database`, every instance has
-   * to share it.
+   * to share it, and a store that reads a declared `dbscSession` table is refused.
    */
   store?: DbscStore | ((context: AuthContext) => DbscStore);
-  /** Rename the default store's `dbscSession` model or its fields. */
+  /**
+   * Rename the default store's `dbscSession` model or its fields. Refused next to `store`:
+   * rename the table in the plugin that declares it instead.
+   */
   schema?: InferOptionSchema<typeof dbscSchema>;
   /** Protocol details. The defaults suit almost every app. */
   advanced?: {
@@ -412,6 +416,13 @@ export function resolveDbscOptions(options: DbscOptions = {}): ResolvedDbscOptio
     if (options[key] !== undefined && typeof options[key] !== "function") {
       issues.push(`\`${key}\` must be a function.`);
     }
+  }
+  // dbsc() declares no table for a custom store, so its `schema` would rename nothing, and a
+  // store on Better Auth's adapter would get a new, empty table instead of the renamed one.
+  if (options.store !== undefined && options.schema !== undefined) {
+    issues.push(
+      '`schema` is set next to `store`, but dbsc() declares no table for a custom store, so the rename would be dropped and a store that reads the table through Better Auth\'s adapter would get a new, empty `dbscSession` table. Rename it in the plugin that declares the table, such as `{ id: "dbsc-session-table", schema: { dbscSession: { ...structuredClone(dbscSchema).dbscSession, modelName: "dbsc_session" } } }`, as the README\'s Store section shows, or remove `schema`.',
+    );
   }
   const sessionIdentifier = options.advanced?.sessionIdentifier ?? "better-auth";
   if (!/^[\x20-\x7e]+$/.test(sessionIdentifier)) {
@@ -1061,6 +1072,27 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             "process. A session bound on one instance would count as unbound on every other, and " +
             "on this one after a restart, so a copy of its session cookie would work there " +
             "without the bound cookie. Set `database`, or pass a `store` that every instance shares.",
+        );
+      }
+      // The same holds for a custom store that reads a `dbscSession` table through Better Auth's
+      // adapter, as `createAdapterDbscStore` does. That table is one a plugin declares, matched
+      // by its key as the adapter looks it up, so a table renamed with `modelName` counts too.
+      const declaring =
+        config.store && !ctx.options.database
+          ? ctx.options.plugins?.find(
+              (plugin) => plugin.schema && Object.hasOwn(plugin.schema, DBSC_MODEL),
+            )
+          : undefined;
+      if (declaring) {
+        throw new BetterAuthError(
+          `dbsc() has a custom \`store\`, and the \`${declaring.id}\` plugin declares the ` +
+            "`dbscSession` model, but there is no `database`, so Better Auth keeps that table in " +
+            "the memory of each process. A store that reads it through Better Auth's adapter, " +
+            "such as one built on `createAdapterDbscStore`, would count a session bound on one " +
+            "instance as unbound on every other, and on this one after a restart, so a copy of " +
+            "its session cookie would work there without the bound cookie. Set `database`, or " +
+            "keep bindings in a store with its own backend that every instance shares, such as " +
+            "Redis, and stop declaring the table.",
         );
       }
       if (
