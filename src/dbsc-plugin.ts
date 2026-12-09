@@ -581,6 +581,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
   const replacedUnproven = new WeakMap<object, Set<string>>();
 
   /**
+   * The session token each request offered DBSC, keyed like `createdSessions`. An after hook
+   * that runs after this plugin's can still delete that session: `twoFactor()` does when the
+   * sign-in needs a second factor. The delete hook then takes the offer back.
+   */
+  const offeredSessions = new WeakMap<object, string>();
+
+  /**
    * Requests that answered a `freshProof` path. An endpoint dispatched inside the same
    * request (the OAuth provider's consent re-enters `/oauth2/authorize` this way) is not
    * challenged again: the answer was spent on the outer one, so it could never pass.
@@ -1151,6 +1158,14 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
                   if (await store.find(session.id)) releasing.add(session);
                 },
                 async after(session: Session, endpoint) {
+                  // The browser would make a key for a session that's gone, and its late
+                  // registration would report the next session as `registration_refused`.
+                  if (endpoint && offeredSessions.get(endpoint.context) === session.token) {
+                    // Better Auth merges each after hook's headers into these before the next runs.
+                    const { responseHeaders } = endpoint.context as { responseHeaders?: Headers };
+                    for (const name of getDbscHeaderNames("registration", config.advanced.headers))
+                      responseHeaders?.delete(name);
+                  }
                   await storeFor(ctx).delete(session.id);
                   if (!releasing.delete(session)) return;
                   await emitFrom(ctx, endpoint ?? null, {
@@ -1625,6 +1640,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             });
             for (const name of getDbscHeaderNames("registration", config.advanced.headers))
               ctx.setHeader(name, value);
+            offeredSessions.set(ctx.context, issued.session.token);
           }),
         },
       ],
