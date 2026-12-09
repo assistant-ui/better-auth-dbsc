@@ -43,9 +43,11 @@ import {
   DBSC_ERROR_CODES,
   dbscSchema,
   resolveDbscOptions,
+  type DbscBinding,
   type DbscCarrier,
   type DbscEvent,
   type DbscOptions,
+  type DbscStore,
   type DbscStoreAdapter,
 } from "../src/index.ts";
 import {
@@ -3235,6 +3237,149 @@ describe("store", () => {
     expect(bound.register.status).toBe(200);
     expect(await bound.browser.status()).toBe("bound");
   });
+
+  // A store built on Better Auth's adapter reads the table another plugin declares. Without
+  // `database`, Better Auth keeps that table in the memory of each process, as it would the
+  // default store's, so a copy of a session cookie bound on one instance would work on another.
+  it("refuses to start a store on a declared dbscSession table without a database, renamed or not", async () => {
+    const shared = memorySecondaryStorage();
+    const store = (ctx: { adapter: unknown }) =>
+      createAdapterDbscStore(ctx.adapter as DbscStoreAdapter);
+    const table = structuredClone(dbscSchema).dbscSession;
+    await expect(
+      sharingSessions(shared, [
+        dbsc({ store }),
+        { id: "dbsc-session-table", schema: { dbscSession: table } },
+      ]).$context,
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: dbsc() has a custom \`store\`, and the \`dbsc-session-table\` plugin declares the \`dbscSession\` model, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A store that reads it through Better Auth's adapter, such as one built on \`createAdapterDbscStore\`, would count a session bound on one instance as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or keep bindings in a store with its own backend that every instance shares, such as Redis, and stop declaring the table.]`,
+    );
+    // Matched by its key, so a table renamed with `modelName` is caught too.
+    const renamed = { dbscSession: { ...table, modelName: "dbsc_session" } };
+    await expect(
+      sharingSessions(shared, [dbsc({ store }), { id: "renamed-table", schema: renamed }]).$context,
+    ).rejects.toThrow(/`renamed-table` plugin declares the `dbscSession` model/);
+    // Without `secondaryStorage` too, it's stateless, and gets that refusal first.
+    await expect(
+      sharingSessions(undefined, [dbsc({ store }), { id: "dbsc-session-table", schema: renamed }])
+        .$context,
+    ).rejects.toThrow(/no `database` or `secondaryStorage`/);
+  });
+
+  it("starts without a database on a store with its own backend, and with a declared table on a memory adapter passed as the database", async () => {
+    const shared = memorySecondaryStorage();
+    // Each instance builds its own store over a key-value store they share, as with Redis.
+    const kv = new Map<string, string>();
+    const instance = () =>
+      sharingSessions(shared, [dbsc({ store: () => kvStore(kv) }), anonymous()]);
+    const first = instance();
+    const second = instance();
+    // `signUpAndBind` and `Browser` are typed for the options `createTestAuth` passes.
+    const { browser, register } = await signUpAndBind(first as never);
+    expect(register.status).toBe(200);
+    const copy = new Browser(second as never);
+    for (const [name, value] of browser.cookies) copy.cookies.set(name, value);
+    copy.cookies.delete(BOUND_COOKIE);
+    expect(await copy.getSession()).toBeNull();
+    await expect(
+      sharingSessions(shared, [dbsc({ store: createMemoryDbscStore() }), anonymous()]).$context,
+    ).resolves.toBeDefined();
+
+    // Passed on purpose, it is the database, so a store on a table it declares starts too.
+    const onMemory = sharingSessions(
+      shared,
+      [
+        dbsc({
+          store: (ctx) => createAdapterDbscStore(ctx.adapter as unknown as DbscStoreAdapter),
+        }),
+        { id: "dbsc-session-table", schema: structuredClone(dbscSchema) },
+      ],
+      {
+        database: memoryAdapter({
+          user: [],
+          session: [],
+          account: [],
+          verification: [],
+          dbscSession: [],
+        }),
+      },
+    );
+    const bound = await signUpAndBind(onMemory as never);
+    expect(bound.register.status).toBe(200);
+    expect(await bound.browser.status()).toBe("bound");
+  });
+
+  // dbsc() declares no table for a custom store, so `schema` there renamed nothing. An app on
+  // 0.3.0, which declared the renamed table for any store, would migrate a new, empty
+  // `dbscSession` table after upgrading, and every binding made before would read as plain.
+  it("refuses `schema` next to a custom store, and says where the rename goes", () => {
+    const schema = { dbscSession: { modelName: "dbsc_session" } };
+    expect(() => dbsc({ store: createMemoryDbscStore(), schema }))
+      .toThrowErrorMatchingInlineSnapshot(`
+      [BetterAuthError: Invalid dbsc() options:
+        - \`schema\` is set next to \`store\`, but dbsc() declares no table for a custom store, so the rename would be dropped and a store that reads the table through Better Auth's adapter would get a new, empty \`dbscSession\` table. Rename it in the plugin that declares the table, such as \`{ id: "dbsc-session-table", schema: { dbscSession: { ...structuredClone(dbscSchema).dbscSession, modelName: "dbsc_session" } } }\`, as the README's Store section shows, or remove \`schema\`.]
+    `);
+    expect(() => dbsc({ store: () => createMemoryDbscStore(), schema })).toThrow(
+      "`schema` is set next to `store`",
+    );
+    // It renames the default store's table, as before.
+    expect(() => dbsc({ schema })).not.toThrow();
+  });
+
+  it("keeps bindings in a table renamed where it's declared, as the README shows for a custom store", async () => {
+    const store = (ctx: { adapter: unknown }) =>
+      createAdapterDbscStore(ctx.adapter as DbscStoreAdapter);
+    // What dbsc() declared for a custom store with `schema` on 0.3.0, and for the default one now.
+    const before = await createTestAuth({
+      schema: { dbscSession: { modelName: "dbsc_session", fields: { sessionId: "session_id" } } },
+    });
+    const earlier = await signUpAndBind(before.auth);
+
+    // The README's recipe.
+    const table = structuredClone(dbscSchema).dbscSession;
+    const options = {
+      baseURL: ORIGIN,
+      secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+      database: before.database,
+      emailAndPassword: { enabled: true },
+      advanced: { disableOriginCheck: false },
+      logger: { disabled: true },
+      plugins: [
+        dbsc({ store }),
+        {
+          id: "dbsc-session-table",
+          schema: {
+            dbscSession: {
+              ...table,
+              modelName: "dbsc_session",
+              fields: {
+                ...table.fields,
+                sessionId: { ...table.fields.sessionId, fieldName: "session_id" },
+              },
+            },
+          },
+        },
+      ],
+    } satisfies BetterAuthOptions;
+    await (await getMigrations(options)).runMigrations();
+    const auth = betterAuth(options);
+    expect(tableNames(before.database)).not.toContain("dbscSession");
+
+    const { browser, device } = await signUpAndBind(auth as never);
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    const rows = before.database
+      .prepare('select "session_id", "proofCount" from "dbsc_session"')
+      .all() as { proofCount: number }[];
+    expect(rows.map(({ proofCount }) => proofCount).sort()).toEqual([0, 1]);
+
+    // A binding made before still needs its bound cookie, and its key still refreshes it.
+    const copy = new Browser(auth as never);
+    for (const [name, value] of earlier.browser.cookies) copy.cookies.set(name, value);
+    copy.cookies.delete(BOUND_COOKIE);
+    expect(await copy.getSession()).toBeNull();
+    expect((await refreshLikeChrome(copy, earlier.device)).status).toBe(200);
+    expect(await copy.getSession()).not.toBeNull();
+  });
 });
 
 /**
@@ -3243,7 +3388,7 @@ describe("store", () => {
  */
 function sharingSessions(
   secondaryStorage: BetterAuthOptions["secondaryStorage"],
-  plugin: BetterAuthPlugin,
+  plugins: BetterAuthPlugin | BetterAuthPlugin[],
   extra: Partial<BetterAuthOptions> = {},
 ) {
   return betterAuth({
@@ -3254,9 +3399,35 @@ function sharingSessions(
     emailAndPassword: { enabled: true },
     advanced: { disableOriginCheck: false },
     logger: { disabled: true },
-    plugins: [plugin],
+    plugins: [plugins].flat(),
     ...extra,
   });
+}
+
+/** A store with its own backend: bindings as JSON in a key-value store, as with Redis. Not atomic. */
+function kvStore(kv: Map<string, string>): DbscStore {
+  return {
+    async find(sessionId) {
+      const value = kv.get(`dbsc:${sessionId}`);
+      return value ? (JSON.parse(value) as DbscBinding) : null;
+    },
+    async bind(binding) {
+      if (kv.has(`dbsc:${binding.sessionId}`)) return false;
+      kv.set(`dbsc:${binding.sessionId}`, JSON.stringify(binding));
+      return true;
+    },
+    async spend(sessionId, kind, issuedAtMs) {
+      const key = `dbsc-spent:${kind}:${sessionId}`;
+      if (!kv.has(`dbsc:${sessionId}`) || Number(kv.get(key) ?? -1) >= issuedAtMs) return false;
+      kv.set(key, String(issuedAtMs));
+      return true;
+    },
+    async delete(sessionId) {
+      kv.delete(`dbsc:${sessionId}`);
+      kv.delete(`dbsc-spent:refresh:${sessionId}`);
+      kv.delete(`dbsc-spent:fresh-proof:${sessionId}`);
+    },
+  };
 }
 
 /** Better Auth's `secondaryStorage`, in process memory. */
@@ -4255,7 +4426,7 @@ describe("rateLimit", () => {
       // The proof was never checked, so nothing is reported, and the bound cookie stays.
       expect(events).toEqual([]);
       expect(await browser.status()).toBe("bound");
-      // A refresh without a proof isn't counted: the browser still gets a challenge.
+      // A refresh without a proof counts against the other budget: the browser still gets a challenge.
       expect((await browser.refresh()).status).toBe(403);
 
       // Registration has its own budget: a lost answer is sent again until it runs out.
@@ -4298,6 +4469,197 @@ describe("rateLimit", () => {
       expect((await owner.browser.refresh(proof)).status).toBe(200);
     },
   );
+
+  /** A refresh as Chrome sends it without a challenge, and a registration whose proof names none. */
+  const NO_PROOF = { "sec-secure-session-id": '"better-auth"' };
+  const NO_CHALLENGE = { "secure-session-response": "a.b.c" };
+
+  /** Statuses of `times` POSTs to `path` from `browser`. */
+  const repeat = async (
+    browser: Browser,
+    path: string,
+    headers: Record<string, string>,
+    times: number,
+  ) => {
+    const statuses = [];
+    for (let i = 0; i < times; i++)
+      statuses.push((await browser.fetch(path, { method: "POST", headers })).status);
+    return statuses;
+  };
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "counts requests without a valid challenge against a budget of their own, and refuses them before reading what they skip (%s)",
+    async (storage) => {
+      const events: DbscEvent[] = [];
+      const { auth, database } = await createTestAuth(
+        { rateLimit: { max: 3 }, onEvent: (event) => void events.push(event) },
+        limiter(storage),
+      );
+      // The sender's own session, never bound, sending no challenge.
+      const browser = behind(new Browser(auth), newAddress());
+      await browser.signUp();
+      expect(await repeat(browser, "/dbsc/refresh", NO_PROOF, 3)).toEqual([200, 200, 200]);
+      expect(await repeat(browser, "/dbsc/register", NO_CHALLENGE, 3)).toEqual([400, 400, 400]);
+      expect(events.map(({ type }) => type)).toEqual([
+        ...Array<string>(3).fill("terminated"),
+        ...Array<string>(3).fill("registration_refused"),
+      ]);
+
+      const reads = vi.spyOn(database, "prepare");
+      const refused = await browser.fetch("/dbsc/refresh", { method: "POST", headers: NO_PROOF });
+      const flood = [
+        ...(await repeat(browser, "/dbsc/refresh", NO_PROOF, 50)),
+        ...(await repeat(browser, "/dbsc/register", NO_CHALLENGE, 50)),
+      ];
+      const statements = reads.mock.calls.map(([sql]) => String(sql));
+      reads.mockRestore();
+
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toMatchObject({ code: "DBSC_RATE_LIMITED" });
+      expect(Number(refused.headers.get("x-retry-after"))).toBeGreaterThan(0);
+      expect(new Set(flood)).toEqual(new Set([429]));
+      // Past the budget a request reads its session, and not its binding, and sends no event.
+      expect(statements.filter((sql) => sql.includes('"dbscSession"'))).toEqual([]);
+      expect(events).toHaveLength(6);
+    },
+  );
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "never refuses a request whose challenge checks out for the requests a copied cookie sends without one (%s)",
+    async (storage) => {
+      const events: DbscEvent[] = [];
+      const { auth } = await createTestAuth(
+        { rateLimit: { max: 3 }, onEvent: (event) => void events.push(event) },
+        limiter(storage),
+      );
+      const owner = await bindFrom(auth);
+      // The session cookie alone, copied to another machine.
+      const copy = behind(new Browser(auth), newAddress());
+      copy.cookies.set(SESSION_COOKIE, owner.browser.cookies.get(SESSION_COOKIE)!);
+      events.length = 0;
+      expect(await repeat(copy, "/dbsc/refresh", NO_PROOF, 5)).toEqual([403, 403, 403, 429, 429]);
+      expect(await repeat(copy, "/dbsc/register", NO_CHALLENGE, 5)).toEqual([
+        400, 400, 400, 429, 429,
+      ]);
+      expect(events.map(({ type }) => type)).toEqual([
+        ...Array<string>(3).fill("refresh_challenged"),
+        ...Array<string>(3).fill("registration_refused"),
+      ]);
+
+      // The owner's browser signs the challenge from its last answer, and sends again a
+      // registration whose answer was lost.
+      owner.browser.cookies.delete(BOUND_COOKIE);
+      const proof = await owner.device.refreshProof(
+        challengeFrom(owner.register.headers.get("secure-session-challenge")),
+      );
+      expect((await owner.browser.refresh(proof)).status).toBe(200);
+      const again = await owner.device.registrationProof(owner.registration);
+      expect((await owner.browser.register(again)).status).toBe(200);
+      expect(await owner.browser.status()).toBe("bound");
+
+      // A refresh with no challenge, as after a restart, shares the copy's budget.
+      owner.browser.cookies.delete(BOUND_COOKIE);
+      expect((await owner.browser.refresh()).status).toBe(429);
+    },
+  );
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "lets a browser's own flows through, each sending at most one request without a valid challenge (%s)",
+    async (storage) => {
+      const { auth, clock } = await createTestAuth(
+        { rateLimit: { window: 3600, max: 5 } },
+        limiter(storage),
+      );
+      const { browser, device, registration, register } = await bindFrom(auth);
+
+      // A registration whose answer was lost, sent again.
+      const again = await device.registrationProof(registration);
+      expect((await browser.register(again)).status).toBe(200);
+
+      // Two tabs refresh at once over the challenge from the last answer.
+      clock.advance(1);
+      const proof = await device.refreshProof(
+        challengeFrom(register.headers.get("secure-session-challenge")),
+      );
+      const tabs = await Promise.all([browser.refresh(proof), browser.refresh(proof)]);
+      expect(tabs.map((response) => response.status).sort()).toEqual([200, 403]);
+
+      // The 403-then-proof exchange of a browser that kept no challenge, as after a restart.
+      clock.advance(1);
+      browser.cookies.delete(BOUND_COOKIE);
+      const refreshed = await refreshLikeChrome(browser, device);
+      expect(refreshed.status).toBe(200);
+
+      // A browser idle past the challenge's lifetime signs the one it kept, then the new one.
+      clock.advance(301);
+      const kept = challengeFrom(refreshed.headers.get("secure-session-challenge"));
+      const stale = await browser.refresh(await device.refreshProof(kept));
+      expect(stale.status).toBe(403);
+      const next = challengeFrom(stale.headers.get("secure-session-challenge"));
+      expect((await browser.refresh(await device.refreshProof(next))).status).toBe(200);
+      expect(await browser.status()).toBe("bound");
+
+      // Those sent two requests without a valid challenge, so three more fit in the budget.
+      expect(await repeat(browser, "/dbsc/refresh", NO_PROOF, 4)).toEqual([403, 403, 403, 429]);
+    },
+  );
+
+  it.each(["memory", "database"] as const)(
+    "counts a challenge issued for a session the request doesn't refresh as no challenge (%s)",
+    async (storage) => {
+      const { auth } = await createTestAuth({ rateLimit: { max: 2 } }, limiter(storage));
+      // A challenge for a session that has since ended...
+      const ended = await bindFrom(auth);
+      const endedCookie = ended.browser.cookies.get(SESSION_COOKIE)!;
+      const proof = await ended.device.refreshProof(
+        challengeFrom(ended.register.headers.get("secure-session-challenge")),
+      );
+      expect((await ended.browser.post("/sign-out", {})).status).toBe(200);
+
+      // ...sent after the cookie of a live session, bound or not.
+      const bound = await bindFrom(auth);
+      const plain = behind(new Browser(auth), newAddress());
+      await plain.signUp();
+      for (const [browser, status] of [
+        [bound.browser, 403],
+        [plain, 200],
+      ] as const) {
+        const cookie = `${SESSION_COOKIE}=${browser.cookies.get(SESSION_COOKIE)}; ${SESSION_COOKIE}=${endedCookie}`;
+        const headers = { ...NO_PROOF, "secure-session-response": proof, cookie };
+        expect(await repeat(browser, "/dbsc/refresh", headers, 3)).toEqual([status, status, 429]);
+      }
+    },
+  );
+
+  it("never counts a bound admin's refresh while impersonating as one without a challenge", async () => {
+    const { auth, database } = await createTestAuth(
+      { rateLimit: { max: 2 } },
+      { ...limiter("memory"), plugins: [admin()] },
+    );
+    const { browser, device } = await bindFrom(auth);
+    const adminSession = await browser.getSession();
+    database
+      .prepare('update "user" set "role" = ? where "id" = ?')
+      .run("admin", adminSession!.user.id as string);
+    const target = behind(new Browser(auth), newAddress());
+    await target.signUp();
+    const userId = (await target.getSession())!.user.id;
+    expect((await browser.post("/admin/impersonate-user", { userId })).status).toBe(200);
+
+    // Refreshes without a proof count against the impersonation session, and get the admin's
+    // challenge.
+    browser.cookies.delete(BOUND_COOKIE);
+    expect((await browser.refresh()).status).toBe(403);
+    const challenged = await browser.refresh();
+    expect(challenged.status).toBe(403);
+    expect((await browser.refresh()).status).toBe(429);
+    // The admin's key signs a challenge issued for the admin's own session.
+    const proof = await device.refreshProof(
+      challengeFrom(challenged.headers.get("secure-session-challenge")),
+    );
+    expect((await browser.refresh(proof)).status).toBe(200);
+    expect((await browser.getSession())?.session.impersonatedBy).toBe(adminSession!.user.id);
+  });
 
   it("leaves register and refresh unlimited when turned off", async () => {
     const { auth, clock } = await createTestAuth(

@@ -143,7 +143,7 @@ npx @better-auth/cli generate   # or: npx @better-auth/cli migrate
 
 The SQLite output is checked in at [`migrations/sqlite/0001_dbsc_session.sql`](migrations/sqlite/0001_dbsc_session.sql) and regenerated with `pnpm generate:migrations`. Rename the model or its fields with `schema`, for example `dbsc({ schema: { dbscSession: { modelName: "dbsc_session" } } })`.
 
-To keep bindings somewhere else, such as Redis, KV, or an existing table, pass a [`store`](#store). `dbsc()` then declares no table.
+To keep bindings somewhere else, such as Redis, KV, or an existing table, pass a [`store`](#store). `dbsc()` then declares no table, and refuses `schema`: rename the table where it's declared, as [Store](#store) shows.
 
 ## Options
 
@@ -199,12 +199,12 @@ BetterAuthError: Invalid dbsc() options:
 | `enforcement.enabled` | `true` drops the cookie of a bound session that has no live bound cookie. `false` is for rollouts: sessions are bound and every request is still checked, and `onEvent` gets `credential_missing` exactly as with enforcement, but nothing is dropped or refused and the endpoint gets the request as it arrived. Watch the events, then turn it on. The check costs the same reads either way: the session and its binding for each session token a request carries (see [Limits](#limits)). `freshProof` needs it on: `dbsc()` refuses to start rather than skip its proofs. |
 | `enforcement.exclude` | Paths left alone, such as `["/health/"]`. A trailing `/` matches child paths. A `freshProof` path can't be excluded: `dbsc()` refuses to start rather than skip its proof. |
 | `freshProof` | Paths that need a proof made after the request arrived. See [freshProof](#freshproof-sensitive-actions). |
-| `rateLimit` | Per-session limit on `/dbsc/register` and `/dbsc/refresh`: at most `max` requests to each in `window` seconds. A request counts once its challenge checks out, before its proof's signature is checked, so only a client holding the session's cookie and a challenge issued for it can use up that session's budget. Past it, the request gets `429 DBSC_RATE_LIMITED` with `X-Retry-After`, nothing is spent, and no event is sent. Counts live in Better Auth's rate-limit storage (`rateLimit.storage`, or `customStorage`), and the limit applies while Better Auth's limiter is on, which is in production by default. Better Auth's per-address limit doesn't apply to either path: see [Limits](#limits). |
+| `rateLimit` | Per-session limit on `/dbsc/register` and `/dbsc/refresh`: at most `max` requests to each in `window` seconds, in each of two budgets. A request whose challenge was issued for the session counts once that checks out, before its proof's signature is checked. Any other request that reaches a live session, such as a refresh without a proof or a registration with an expired challenge, counts against a budget of its own as soon as its session is read, so it can't spend what the browser's proofs need. Only a client holding the session's cookie can use up either budget. Past one, the request gets `429 DBSC_RATE_LIMITED` with `X-Retry-After`, nothing is spent, and no event is sent. Counts live in Better Auth's rate-limit storage (`rateLimit.storage`, or `customStorage`), and the limit applies while Better Auth's limiter is on, which is in production by default. Better Auth's per-address limit doesn't apply to either path: see [Limits](#limits). |
 | `onEvent` | Receives registrations, refreshes, refusals, and theft signals. See [Events](#events). |
 | `shouldRegister` | Decides per sign-in whether to offer DBSC, for example only for some users. It runs only for a session the request created, not one it refreshed or switched to. Return `false` to skip. |
 | `now` | The clock in milliseconds, for tests. |
 | `store` | A `DbscStore`, or `(ctx) => DbscStore`, to keep bindings outside the default table. See [Store](#store). |
-| `schema` | Renames the default store's `dbscSession` model or its fields. |
+| `schema` | Renames the default store's `dbscSession` model or its fields. Refused next to `store`, which gets no table: rename the table where it's declared, as [Store](#store) shows. |
 | `advanced.sessionIdentifier` | The browser keys DBSC sessions by site and this value. One value per app means a new sign-in replaces the old DBSC session instead of adding another. Give apps that share a site different values. |
 | `advanced.allowedRefreshInitiators` | Hosts whose links and redirects may trigger a refresh, besides the session's own origin (or its site, with `scope.includeSite`). Browsers compare each entry to the requesting page's host: `*` matches any host, `*.example.com` matches subdomains of `example.com` but not `example.com` itself, and any other entry must equal the host, lowercase, with no scheme, port, or path. Write `idp.example.com`, not `https://idp.example.com`. An entry no host can match makes `dbsc()` refuse to start, with the corrected form in the error. `["*"]` lets a user coming back from an OAuth provider arrive signed in. `[]` adds no hosts. |
 | `advanced.headers` | `"standard"` sends `Secure-Session-*`, from the W3C draft and shipping Chrome. `"legacy"` sends `Sec-Session-*`, from the origin trial. `"both"` sends both. Request headers are always read under both names. |
@@ -402,7 +402,7 @@ The three HTTP endpoints carry OpenAPI metadata, so Better Auth's `openAPI()` pl
 | `DBSC_BINDING_REQUIRED` | 403 | A `freshProof` path with `unbound: "deny"` got a plain session. |
 | `SESSION_NOT_FRESH` | 403 | Better Auth's own code, for `unbound: "fresh-session"`. |
 | `DBSC_CHALLENGE_REQUIRED` | 403 | A refresh needs a proof over the new challenge. The browser retries. |
-| `DBSC_RATE_LIMITED` | 429 | The session sent more than `rateLimit.max` registrations or refreshes with a valid challenge in `rateLimit.window` seconds. `X-Retry-After` says how many seconds until it can again. |
+| `DBSC_RATE_LIMITED` | 429 | The session sent more than `rateLimit.max` registrations or refreshes with a valid challenge in `rateLimit.window` seconds, or more than `rateLimit.max` without one. `X-Retry-After` says how many seconds until it can again. |
 | `DBSC_SESSION_ID_REQUIRED` | 400 | A refresh without `Sec-Secure-Session-Id`, so not from the browser. |
 | `DBSC_DISABLED`, `DBSC_PROOF_REQUIRED`, `DBSC_INVALID_CHALLENGE`, `DBSC_INVALID_PROOF`, `DBSC_BOUND_TO_OTHER_KEY` | 400 | A registration was refused. `DBSC_INVALID_PROOF` carries the `DbscError` as its `cause`. |
 | `DBSC_SESSION_REQUIRED` | 401 | A registration without a signed-in session. |
@@ -430,7 +430,7 @@ With `onEvent` set, `find` can run inside a Better Auth transaction. The session
 
 If sessions live only in `secondaryStorage`, the default store refuses to start, because its rows reference `session.id`. Set `session.storeSessionInDatabase: true` or pass a `store`.
 
-Without `database`, the default store refuses to start too. Better Auth then keeps its tables in the memory of each process, so a session bound on one instance would count as unbound on the others, which would accept a copy of its session cookie. Set `database`, or pass a `store` that every instance shares.
+Without `database`, the default store refuses to start too. Better Auth then keeps its tables in the memory of each process, so a session bound on one instance would count as unbound on the others, which would accept a copy of its session cookie. Set `database`, or pass a `store` with its own backend that every instance shares, such as Redis.
 
 With a custom `store`, `dbsc()` declares no `dbscSession` table, so migrations don't create one and nothing references `session`. A table an earlier migration created stays, because Better Auth's migrate never drops one. A store that keeps using that table, such as one built on `createAdapterDbscStore`, has to declare it, because Better Auth's adapter only reads models a plugin declares. Without that, every request that carries a session fails with `Model "dbscSession" not found in schema`:
 
@@ -441,6 +441,28 @@ plugins: [dbsc({ store }), { id: "dbsc-session-table", schema: structuredClone(d
 ```
 
 Pass a copy, not `dbscSchema` itself: Better Auth 1.7.0 writes into the schema a plugin gives it, such as the resolved name of a renamed `session` model, and every other user of `dbscSchema` in the process would see the change.
+
+To rename that table or its fields, rename them where it's declared. `dbsc()` refuses `schema` next to `store`, because it declares no table to rename. On 0.3.0 it declared the renamed table for any store, so an app that passed both keeps its table, and the bindings in it, this way:
+
+```ts
+const table = structuredClone(dbscSchema).dbscSession;
+
+plugins: [
+  dbsc({ store }),
+  {
+    id: "dbsc-session-table",
+    schema: {
+      dbscSession: {
+        ...table,
+        modelName: "dbsc_session",
+        fields: { ...table.fields, sessionId: { ...table.fields.sessionId, fieldName: "session_id" } },
+      },
+    },
+  },
+],
+```
+
+Without `database`, such a store has the default store's problem: Better Auth keeps the declared table in the memory of each process. So `dbsc()` with a custom `store` refuses to start without `database` when any plugin declares the `dbscSession` model, renamed or not. Set `database`, or keep bindings in a store with its own backend, such as Redis, and stop declaring the table.
 
 ## Client
 
@@ -522,7 +544,7 @@ npm's trusted publisher must name the environment: `npm trust github @assistant-
 - **`freshProof` sees another plugin's session only when that plugin runs first.** With `apiKey()` listed after `dbsc()`, an API key reaches a path with `unbound: "deny"`. List it first: see [Hook order](#hook-order).
 - **Impersonation sessions aren't bound.** `admin()`'s impersonation session is never offered DBSC, so a copy of it works on another machine as the impersonated user until it ends: an hour by default, set by `impersonationSessionDuration`. The admin's own session stays bound.
 - **One bound account per browser.** With `multiSession()`, only the latest account to register stays bound in a browser. Every request then reports each other bound account as `credential_missing` with `via: "multi-session"`, so don't alert on that `via` alone.
-- **DBSC requests are limited per session, not per address.** Better Auth's limiter counts requests by address before it knows their session, so a flood from an address the browser shares, or in production from any client without a usable `x-forwarded-for`, would refuse the browser's refresh and registration. `/dbsc/register` and `/dbsc/refresh` skip it, unless your `rateLimit.customRules` names them. A request without a valid session cookie reads nothing from the database. One with a live session cookie but no challenge issued for that session isn't counted and costs no more reads than `/get-session` with that cookie, and refresh answers it with a challenge. So a copied session cookie can use up its session's budget, and the owner's refreshes then get `429` until the copy stops. Meanwhile the owner's bound cookie lapses and the browser reads as signed out. Nothing is revoked, and the binding still refuses the copy.
+- **DBSC requests are limited per session, not per address.** Better Auth's limiter counts requests by address before it knows their session, so a flood from an address the browser shares, or in production from any client without a usable `x-forwarded-for`, would refuse the browser's refresh and registration. `/dbsc/register` and `/dbsc/refresh` skip it, unless your `rateLimit.customRules` names them. A request with a live session cookie but no challenge issued for that session counts against the session's budget for requests without one as soon as the session is read. Past that budget, the request reads only its session (and the rate-limit storage), gets `429`, and sends no event. A request without a live session isn't counted: it reads nothing without a validly signed session cookie and looks the session up once with one, and refresh reports each such request as `terminated`, however many arrive. A copied session cookie can use up both of its session's budgets, and the owner's refreshes then get `429` until the copy stops. A refresh that signs the challenge from the browser's last answer counts only against the budget for valid challenges, which the copy uses up only by asking for challenges and sending proofs over them. Chromium keeps that challenge in memory, though, so its first refresh after a restart has none, and one more than `challengeExpiresIn` seconds after the last answer, as after the tab sat idle, has an expired one. Those count against the other budget. Meanwhile the owner's bound cookie lapses and the browser reads as signed out. Nothing is revoked, and the binding still refuses the copy.
 - **DBSC requests skip Better Auth's origin check.** The browser's registration and refresh requests aren't guaranteed to carry `Origin`. On those two endpoints the CSRF defense is the signed proof over a server challenge, and refresh also requires the `Sec-Secure-Session-Id` header, which a page can't send cross-site without a preflight.
 - **No stateless mode.** Without `database` or `secondaryStorage`, Better Auth keeps sessions only in the cookie cache and in the memory of the process that created them. `dbsc()` looks up each request's session on the server, so every other instance, and the same one after a restart, would sign them out. It refuses to start there instead: set `database`.
 - **Two database reads per request for each session token it carries.** The gate reads the session and its binding (`findSession`, then the `dbscSession` row) to know whether a bound cookie is required. This happens on every Better Auth call, `getSession` included, even with `session.cookieCache` on, and with `enforcement.enabled: false` too, where it only reports. Each `multiSession()` or `admin_session` cookie adds two more, and so does a session that an earlier hook cached from somewhere the request doesn't carry a session token, such as an API key. Without `multiSession()` installed, `_multi-` cookies cost nothing: nothing else in Better Auth reads them, so the check skips them.
