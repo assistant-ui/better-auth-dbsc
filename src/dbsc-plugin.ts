@@ -1074,6 +1074,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             "your own `store` to dbsc().",
         );
       }
+      // Better Auth runs plugin hooks in the order of `plugins`. anonymous()'s before hook keeps
+      // the session it read for a later request, so it has to read the request after the check.
+      const plugins = ctx.options.plugins ?? [];
+      const anonymousAt = plugins.findIndex((plugin) => plugin.id === "anonymous");
+      if (anonymousAt !== -1 && anonymousAt < plugins.findIndex((plugin) => plugin.id === "dbsc")) {
+        throw new BetterAuthError(
+          "List dbsc() before anonymous() in `plugins`: anonymous()'s hook reads the session " +
+            "before dbsc() checks the bound cookie and keeps what it read for a later request, " +
+            "so a copied session cookie could get past the check.",
+        );
+      }
       // The browser sends registration and refresh itself, with the session cookie and
       // no `Origin` the spec promises, so Better Auth's origin check would refuse them.
       // On these two endpoints a signed proof over a server challenge is the CSRF
