@@ -1246,6 +1246,54 @@ describe("which sessions are offered DBSC", () => {
     expect(await browser.status()).toBe("bound");
   });
 
+  // `oauthPopup()` turns any OAuth callback that carries its signed marker into its popup page,
+  // and only a completed callback clears the marker. `/oauth-popup/start` mints one for anyone.
+  it("offers DBSC for a redirect sign-in after an unfinished popup only once its marker expires", async () => {
+    const { auth } = await createTestAuth({}, withOAuthPopup());
+    /** Signs `browser` in through `idp()` by redirect, wherever the callback leads. */
+    const signInByRedirect = async (browser: Browser) => {
+      const started = await browser.post("/sign-in/social", {
+        provider: "idp",
+        callbackURL: "/dashboard",
+      });
+      const state = new URL((await started.json()).url).searchParams.get("state");
+      return browser.fetch(`/callback/idp?code=idp-code&state=${state}`);
+    };
+    const expectPopupPage = async (browser: Browser, page: Response) => {
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(page.headers.get("secure-session-registration")).toBeNull();
+      expect(page.headers.get("sec-session-registration")).toBeNull();
+      expect(await browser.status()).toBe("unbound");
+    };
+
+    // The user closes the popup at the IdP, and the browser keeps its marker for 10 minutes.
+    const closed = new Browser(auth);
+    const opened = await closed.fetch(
+      `/oauth-popup/start?provider=idp&popupOrigin=${encodeURIComponent(ORIGIN)}`,
+    );
+    const marker = opened.headers
+      .getSetCookie()
+      .find((line) => line.startsWith(`${POPUP_COOKIE}=`));
+    expect(parseSetCookieHeader(marker!).get(POPUP_COOKIE)?.["max-age"]).toBe(600);
+    await expectPopupPage(closed, await signInByRedirect(closed));
+
+    // A marker minted in another browser and planted in this one does the same.
+    const minted = new Browser(auth);
+    await startPopup(minted);
+    const planted = new Browser(auth);
+    planted.cookies.set(POPUP_COOKIE, minted.cookies.get(POPUP_COOKIE)!);
+    await expectPopupPage(planted, await signInByRedirect(planted));
+
+    // Once the browser drops the marker at its `Max-Age`, a redirect sign-in is offered.
+    const later = new Browser(auth);
+    await startPopup(later);
+    later.cookies.delete(POPUP_COOKIE);
+    const response = await oauthCallback(later);
+    await bindFrom(later, response);
+    expect(await later.status()).toBe("bound");
+  });
+
   // `multiSession()` deletes the browser's older session of the same user in its after hook,
   // which runs before dbsc()'s when dbsc() comes last. A `hooks.before` that reads the session
   // makes that older session the one the request acts as.
