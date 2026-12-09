@@ -1326,19 +1326,95 @@ describe("which sessions are offered DBSC", () => {
     },
   );
 
-  // `anonymous()` deletes the anonymous user and its session in its after hook.
-  it.each([false, true])(
-    "offers DBSC when an anonymous user signs up, dbscLast: %s",
-    async (dbscLast) => {
-      const { auth } = await createTestAuth({}, { plugins: [anonymous()] }, { dbscLast });
-      const browser = new Browser(auth);
-      await browser.post("/sign-in/anonymous", {}); // offered, but not registered
+  // `anonymous()` deletes the anonymous user and its session in its after hook. Listed
+  // before dbsc(), it refuses to start: see the next test.
+  it("offers DBSC when an anonymous user signs up", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [anonymous()] });
+    const browser = new Browser(auth);
+    await browser.post("/sign-in/anonymous", {}); // offered, but not registered
 
-      const signUp = await browser.signUp();
-      expect(signUp.status).toBe(200);
-      await bindFrom(browser, signUp);
+    const signUp = await browser.signUp();
+    expect(signUp.status).toBe(200);
+    await bindFrom(browser, signUp);
+    expect(await browser.status()).toBe("bound");
+    expect((await browser.getSession())?.user.isAnonymous).toBe(false);
+  });
+
+  // `anonymous()`'s before hook keeps the session it read for a later request, so it has to
+  // run after the check.
+  it("refuses to start when anonymous() is listed before dbsc()", async () => {
+    const first = await createTestAuth({}, { plugins: [anonymous()] }, { dbscLast: true });
+    await expect(first.auth.$context).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: List dbsc() before anonymous() in \`plugins\`: anonymous()'s hook reads the session before dbsc() checks the bound cookie and keeps what it read for a later request, so a copied session cookie could get past the check.]`,
+    );
+    const between = await createTestAuth(
+      {},
+      { plugins: [anonymous(), multiSession()] },
+      { dbscLast: true },
+    );
+    await expect(between.auth.$context).rejects.toThrow(/List dbsc\(\) before anonymous\(\)/);
+  });
+
+  it("starts with dbsc() listed before anonymous()", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [anonymous()] });
+    await expect(auth.$context).resolves.toBeDefined();
+    // Other plugins can still come before dbsc().
+    const withOthers = betterAuth({
+      baseURL: ORIGIN,
+      secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+      database: new DatabaseSync(":memory:"),
+      logger: { disabled: true },
+      plugins: [multiSession(), dbsc(), anonymous()],
+    });
+    await expect(withOthers.$context).resolves.toBeDefined();
+  });
+
+  // `twoFactor()` deletes the session of a sign-in that still needs a second factor, in its
+  // after hook, which runs after dbsc()'s when dbsc() comes first.
+  it.each([false, true])(
+    "offers DBSC for a sign-in that needs a second factor only once it is given, dbscLast: %s",
+    async (dbscLast) => {
+      let otp = "";
+      const sendOTP = async (data: { otp: string }) => void (otp = data.otp);
+      const { auth } = await createTestAuth(
+        {},
+        { plugins: [twoFactor({ otpOptions: { sendOTP } })] },
+        { dbscLast },
+      );
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      const browser = new Browser(auth);
+      await browser.signUp(email);
+      browser.cookies.clear();
+      const withoutTwoFactor = await browser.signIn(email);
+      expect(withoutTwoFactor.status).toBe(200);
+      await bindFrom(browser, withoutTwoFactor);
       expect(await browser.status()).toBe("bound");
-      expect((await browser.getSession())?.user.isAnonymous).toBe(false);
+      await browser.post("/two-factor/enable", {
+        password: "correct-horse-battery",
+        method: "otp",
+      });
+      expect((await browser.post("/sign-out", {})).status).toBe(200);
+
+      const pending = await browser.signIn(email);
+      expect((await pending.json()).twoFactorRedirect).toBe(true);
+      expect(pending.headers.get("secure-session-registration")).toBeNull();
+      expect(pending.headers.get("sec-session-registration")).toBeNull();
+
+      await browser.post("/two-factor/send-otp", {});
+      const verified = await browser.post("/two-factor/verify-otp", {
+        code: otp,
+        trustDevice: true,
+      });
+      expect(verified.status).toBe(200);
+      await bindFrom(browser, verified);
+      expect(await browser.status()).toBe("bound");
+
+      // A trusted device skips the second factor, so its sign-in keeps its session.
+      expect((await browser.post("/sign-out", {})).status).toBe(200);
+      const trusted = await browser.signIn(email);
+      expect((await trusted.json()).twoFactorRedirect).toBeUndefined();
+      await bindFrom(browser, trusted);
+      expect(await browser.status()).toBe("bound");
     },
   );
 
@@ -3407,6 +3483,89 @@ describe("freshProof", () => {
     // Called on its own, the inner endpoint still needs its own proof.
     clock.advance(1);
     expect((await browser.post("/inner", {})).status).toBe(403);
+  });
+
+  // With `allowPasswordless`, a user without a password needs only the session to read the
+  // TOTP secret and to finish an enrollment, which replaces the session with one offered DBSC.
+  it("keeps a copied pair of cookies from finishing a TOTP enrollment, with the README's paths", async () => {
+    let token = "";
+    const sendMagicLink = async (data: { token: string }) => void (token = data.token);
+    // The README's example, with the paths it says to add for `twoFactor()`.
+    const { auth, clock } = await createTestAuth(
+      {
+        freshProof: {
+          paths: {
+            "/change-email": {},
+            "/passkey/add-passkey": {},
+            "/delete-user": { unbound: "deny" },
+            "/two-factor/enable": {},
+            "/two-factor/disable": {},
+            "/two-factor/verify-totp": {},
+          },
+          unbound: "fresh-session",
+          expiresIn: 60,
+        },
+      },
+      { plugins: [magicLink({ sendMagicLink }), twoFactor({ allowPasswordless: true })] },
+    );
+    const owner = new Browser(auth);
+    await owner.post("/sign-in/magic-link", { email: "owner@example.com" });
+    const signedIn = await owner.fetch(`/magic-link/verify?token=${token}`);
+    const device = await Device.create();
+    const offered = challengeFrom(signedIn.headers.get("secure-session-registration"));
+    expect((await owner.register(await device.registrationProof(offered))).status).toBe(200);
+    clock.advance(1);
+    expect((await owner.post("/two-factor/enable", { method: "totp" })).status).toBe(403);
+    clock.advance(1);
+    await refreshLikeChrome(owner, device);
+    const enabled = await owner.post("/two-factor/enable", { method: "totp" });
+    expect(enabled.status).toBe(200);
+    const { totpURI } = await enabled.json();
+
+    const thief = new Browser(auth);
+    const copyCookies = () => {
+      for (const name of [SESSION_COOKIE, BOUND_COOKIE])
+        thief.cookies.set(name, owner.cookies.get(name)!);
+    };
+    copyCookies();
+    const read = await thief.post("/two-factor/get-totp-uri", {});
+    const code = totpCode((await read.json()).totpURI);
+    const refused = await thief.post("/two-factor/verify-totp", { code });
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).code).toBe("DBSC_FRESH_PROOF_REQUIRED");
+    // The thief ignores the response that deletes the bound cookie.
+    copyCookies();
+    expect((await thief.post("/two-factor/verify-totp", { code })).status).toBe(403);
+    expect((await owner.getSession())?.user.twoFactorEnabled).toBe(false);
+
+    // The owner finishes the enrollment through the retry, and its new session binds.
+    clock.advance(1);
+    expect((await owner.post("/two-factor/verify-totp", { code: totpCode(totpURI) })).status).toBe(
+      403,
+    );
+    clock.advance(1);
+    await refreshLikeChrome(owner, device);
+    const enrolled = await owner.post("/two-factor/verify-totp", { code: totpCode(totpURI) });
+    expect(enrolled.status).toBe(200);
+    await bindFrom(owner, enrolled);
+    expect(await owner.status()).toBe("bound");
+    expect((await owner.getSession())?.user.twoFactorEnabled).toBe(true);
+
+    // A second-factor sign-in carries no session, so its verify-totp needs no proof.
+    const email = `user-${crypto.randomUUID()}@example.com`;
+    const user = new Browser(auth);
+    await user.signUp(email);
+    const body = { password: "correct-horse-battery", method: "totp" };
+    const { totpURI: secret } = await (await user.post("/two-factor/enable", body)).json();
+    expect((await user.post("/two-factor/verify-totp", { code: totpCode(secret) })).status).toBe(
+      200,
+    );
+    user.cookies.clear();
+    expect((await (await user.signIn(email)).json()).twoFactorRedirect).toBe(true);
+    const secondFactor = await user.post("/two-factor/verify-totp", { code: totpCode(secret) });
+    expect(secondFactor.status).toBe(200);
+    await bindFrom(user, secondFactor);
+    expect(await user.status()).toBe("bound");
   });
 });
 
