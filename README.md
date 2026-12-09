@@ -88,7 +88,7 @@ Helpers that read cookies without calling Better Auth are outside this check. `g
 
 ### Hook order
 
-Better Auth runs your `hooks.before` first, then each plugin's before hooks in the order of `plugins`. The check runs in `dbsc()`'s before hook. Any hook can read the session, and a hook that runs before the check sees the session as the request carried it, copied cookie included. The endpoint is safe either way, because the check clears that session, but that hook has already seen it.
+Better Auth runs your `hooks.before` first, then each plugin's before hooks in the order of `plugins`. The check runs in `dbsc()`'s before hook. Any hook can read the session, and a hook that runs before the check sees the session as the request carried it, copied cookie included. The check then clears that session for the endpoint, but that hook has already seen it, and a hook that saves what it read can make a later request act on the copied session. `anonymous()` does that for account linking, so `dbsc()` refuses to start when `anonymous()` comes before it.
 
 - **Put `dbsc()` first in `plugins`.** Then no other plugin's hook runs before the check.
 - **Except `apiKey()`, when it turns API keys into sessions: list it before `dbsc()`.** `freshProof` applies to the sessions that exist when `dbsc()`'s hook runs, and `apiKey()` builds its session in its own hook. Listed after `dbsc()`, an API key passes `unbound: "deny"`. Listing it first is safe: its hook reads only the API key header, looks the key up, and loads its user. It never reads a cookie or the session, so it can't pick up a copied cookie. Your own `customAPIKeyGetter` and `customAPIKeyValidator` run in that hook, so keep session reads out of them. Another plugin that builds a session from its own credential goes first too, once you've checked that its hook reads no cookie and no session.
@@ -227,7 +227,7 @@ dbsc({
 });
 ```
 
-With `twoFactor()`, list `/two-factor/enable` and `/two-factor/disable` too. Each replaces a bound session with one that's offered DBSC, so someone holding both cookies inside the bound-cookie window could bind the replacement to their own key and sign the owner out.
+With `twoFactor()`, list `/two-factor/enable`, `/two-factor/disable`, and `/two-factor/verify-totp` too. Each can replace a bound session with one that's offered DBSC, `/two-factor/verify-totp` when it finishes a TOTP enrollment, so someone holding both cookies inside the bound-cookie window could bind the replacement to their own key and sign the owner out. A sign-in's second factor carries no session, so it still passes without a proof.
 
 On a bound session, the first attempt is refused with `403 DBSC_FRESH_PROOF_REQUIRED` and its bound cookie removed. The refusal comes before the endpoint runs, so nothing has changed yet. [`dbscClient()`](#client) sends the call once more. The browser sees the bound cookie gone, holds the request, refreshes with its key, and then sends it, and that retry passes once. A copied cookie can't answer, however fresh it is: the refresh writes the challenge's nonce into the new bound cookie, and only a cookie that names the challenge answers it. No clocks are compared, so instances whose clocks differ can't make an old cookie look newer. A thief's retry is refused like the first attempt.
 
