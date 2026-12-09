@@ -4378,7 +4378,7 @@ describe("rateLimit", () => {
       // The proof was never checked, so nothing is reported, and the bound cookie stays.
       expect(events).toEqual([]);
       expect(await browser.status()).toBe("bound");
-      // A refresh without a proof isn't counted: the browser still gets a challenge.
+      // A refresh without a proof counts against the other budget: the browser still gets a challenge.
       expect((await browser.refresh()).status).toBe(403);
 
       // Registration has its own budget: a lost answer is sent again until it runs out.
@@ -4421,6 +4421,197 @@ describe("rateLimit", () => {
       expect((await owner.browser.refresh(proof)).status).toBe(200);
     },
   );
+
+  /** A refresh as Chrome sends it without a challenge, and a registration whose proof names none. */
+  const NO_PROOF = { "sec-secure-session-id": '"better-auth"' };
+  const NO_CHALLENGE = { "secure-session-response": "a.b.c" };
+
+  /** Statuses of `times` POSTs to `path` from `browser`. */
+  const repeat = async (
+    browser: Browser,
+    path: string,
+    headers: Record<string, string>,
+    times: number,
+  ) => {
+    const statuses = [];
+    for (let i = 0; i < times; i++)
+      statuses.push((await browser.fetch(path, { method: "POST", headers })).status);
+    return statuses;
+  };
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "counts requests without a valid challenge against a budget of their own, and refuses them before reading what they skip (%s)",
+    async (storage) => {
+      const events: DbscEvent[] = [];
+      const { auth, database } = await createTestAuth(
+        { rateLimit: { max: 3 }, onEvent: (event) => void events.push(event) },
+        limiter(storage),
+      );
+      // The sender's own session, never bound, sending no challenge.
+      const browser = behind(new Browser(auth), newAddress());
+      await browser.signUp();
+      expect(await repeat(browser, "/dbsc/refresh", NO_PROOF, 3)).toEqual([200, 200, 200]);
+      expect(await repeat(browser, "/dbsc/register", NO_CHALLENGE, 3)).toEqual([400, 400, 400]);
+      expect(events.map(({ type }) => type)).toEqual([
+        ...Array<string>(3).fill("terminated"),
+        ...Array<string>(3).fill("registration_refused"),
+      ]);
+
+      const reads = vi.spyOn(database, "prepare");
+      const refused = await browser.fetch("/dbsc/refresh", { method: "POST", headers: NO_PROOF });
+      const flood = [
+        ...(await repeat(browser, "/dbsc/refresh", NO_PROOF, 50)),
+        ...(await repeat(browser, "/dbsc/register", NO_CHALLENGE, 50)),
+      ];
+      const statements = reads.mock.calls.map(([sql]) => String(sql));
+      reads.mockRestore();
+
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toMatchObject({ code: "DBSC_RATE_LIMITED" });
+      expect(Number(refused.headers.get("x-retry-after"))).toBeGreaterThan(0);
+      expect(new Set(flood)).toEqual(new Set([429]));
+      // Past the budget a request reads its session, and not its binding, and sends no event.
+      expect(statements.filter((sql) => sql.includes('"dbscSession"'))).toEqual([]);
+      expect(events).toHaveLength(6);
+    },
+  );
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "never refuses a request whose challenge checks out for the requests a copied cookie sends without one (%s)",
+    async (storage) => {
+      const events: DbscEvent[] = [];
+      const { auth } = await createTestAuth(
+        { rateLimit: { max: 3 }, onEvent: (event) => void events.push(event) },
+        limiter(storage),
+      );
+      const owner = await bindFrom(auth);
+      // The session cookie alone, copied to another machine.
+      const copy = behind(new Browser(auth), newAddress());
+      copy.cookies.set(SESSION_COOKIE, owner.browser.cookies.get(SESSION_COOKIE)!);
+      events.length = 0;
+      expect(await repeat(copy, "/dbsc/refresh", NO_PROOF, 5)).toEqual([403, 403, 403, 429, 429]);
+      expect(await repeat(copy, "/dbsc/register", NO_CHALLENGE, 5)).toEqual([
+        400, 400, 400, 429, 429,
+      ]);
+      expect(events.map(({ type }) => type)).toEqual([
+        ...Array<string>(3).fill("refresh_challenged"),
+        ...Array<string>(3).fill("registration_refused"),
+      ]);
+
+      // The owner's browser signs the challenge from its last answer, and sends again a
+      // registration whose answer was lost.
+      owner.browser.cookies.delete(BOUND_COOKIE);
+      const proof = await owner.device.refreshProof(
+        challengeFrom(owner.register.headers.get("secure-session-challenge")),
+      );
+      expect((await owner.browser.refresh(proof)).status).toBe(200);
+      const again = await owner.device.registrationProof(owner.registration);
+      expect((await owner.browser.register(again)).status).toBe(200);
+      expect(await owner.browser.status()).toBe("bound");
+
+      // A refresh with no challenge, as after a restart, shares the copy's budget.
+      owner.browser.cookies.delete(BOUND_COOKIE);
+      expect((await owner.browser.refresh()).status).toBe(429);
+    },
+  );
+
+  it.each(["memory", "database", "secondary-storage", "custom"] as const)(
+    "lets a browser's own flows through, each sending at most one request without a valid challenge (%s)",
+    async (storage) => {
+      const { auth, clock } = await createTestAuth(
+        { rateLimit: { window: 3600, max: 5 } },
+        limiter(storage),
+      );
+      const { browser, device, registration, register } = await bindFrom(auth);
+
+      // A registration whose answer was lost, sent again.
+      const again = await device.registrationProof(registration);
+      expect((await browser.register(again)).status).toBe(200);
+
+      // Two tabs refresh at once over the challenge from the last answer.
+      clock.advance(1);
+      const proof = await device.refreshProof(
+        challengeFrom(register.headers.get("secure-session-challenge")),
+      );
+      const tabs = await Promise.all([browser.refresh(proof), browser.refresh(proof)]);
+      expect(tabs.map((response) => response.status).sort()).toEqual([200, 403]);
+
+      // The 403-then-proof exchange of a browser that kept no challenge, as after a restart.
+      clock.advance(1);
+      browser.cookies.delete(BOUND_COOKIE);
+      const refreshed = await refreshLikeChrome(browser, device);
+      expect(refreshed.status).toBe(200);
+
+      // A browser idle past the challenge's lifetime signs the one it kept, then the new one.
+      clock.advance(301);
+      const kept = challengeFrom(refreshed.headers.get("secure-session-challenge"));
+      const stale = await browser.refresh(await device.refreshProof(kept));
+      expect(stale.status).toBe(403);
+      const next = challengeFrom(stale.headers.get("secure-session-challenge"));
+      expect((await browser.refresh(await device.refreshProof(next))).status).toBe(200);
+      expect(await browser.status()).toBe("bound");
+
+      // Those sent two requests without a valid challenge, so three more fit in the budget.
+      expect(await repeat(browser, "/dbsc/refresh", NO_PROOF, 4)).toEqual([403, 403, 403, 429]);
+    },
+  );
+
+  it.each(["memory", "database"] as const)(
+    "counts a challenge issued for a session the request doesn't refresh as no challenge (%s)",
+    async (storage) => {
+      const { auth } = await createTestAuth({ rateLimit: { max: 2 } }, limiter(storage));
+      // A challenge for a session that has since ended...
+      const ended = await bindFrom(auth);
+      const endedCookie = ended.browser.cookies.get(SESSION_COOKIE)!;
+      const proof = await ended.device.refreshProof(
+        challengeFrom(ended.register.headers.get("secure-session-challenge")),
+      );
+      expect((await ended.browser.post("/sign-out", {})).status).toBe(200);
+
+      // ...sent after the cookie of a live session, bound or not.
+      const bound = await bindFrom(auth);
+      const plain = behind(new Browser(auth), newAddress());
+      await plain.signUp();
+      for (const [browser, status] of [
+        [bound.browser, 403],
+        [plain, 200],
+      ] as const) {
+        const cookie = `${SESSION_COOKIE}=${browser.cookies.get(SESSION_COOKIE)}; ${SESSION_COOKIE}=${endedCookie}`;
+        const headers = { ...NO_PROOF, "secure-session-response": proof, cookie };
+        expect(await repeat(browser, "/dbsc/refresh", headers, 3)).toEqual([status, status, 429]);
+      }
+    },
+  );
+
+  it("never counts a bound admin's refresh while impersonating as one without a challenge", async () => {
+    const { auth, database } = await createTestAuth(
+      { rateLimit: { max: 2 } },
+      { ...limiter("memory"), plugins: [admin()] },
+    );
+    const { browser, device } = await bindFrom(auth);
+    const adminSession = await browser.getSession();
+    database
+      .prepare('update "user" set "role" = ? where "id" = ?')
+      .run("admin", adminSession!.user.id as string);
+    const target = behind(new Browser(auth), newAddress());
+    await target.signUp();
+    const userId = (await target.getSession())!.user.id;
+    expect((await browser.post("/admin/impersonate-user", { userId })).status).toBe(200);
+
+    // Refreshes without a proof count against the impersonation session, and get the admin's
+    // challenge.
+    browser.cookies.delete(BOUND_COOKIE);
+    expect((await browser.refresh()).status).toBe(403);
+    const challenged = await browser.refresh();
+    expect(challenged.status).toBe(403);
+    expect((await browser.refresh()).status).toBe(429);
+    // The admin's key signs a challenge issued for the admin's own session.
+    const proof = await device.refreshProof(
+      challengeFrom(challenged.headers.get("secure-session-challenge")),
+    );
+    expect((await browser.refresh(proof)).status).toBe(200);
+    expect((await browser.getSession())?.session.impersonatedBy).toBe(adminSession!.user.id);
+  });
 
   it("leaves register and refresh unlimited when turned off", async () => {
     const { auth, clock } = await createTestAuth(
