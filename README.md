@@ -426,7 +426,7 @@ Prune bindings whose session is gone or expired, the way you prune sessions. Tha
 
 `bind` and `spend` must be atomic. Of two racing registrations, at most one binds, and of two requests carrying the same proof, at most one spends. `spend` also refuses a challenge older than the newest one spent. The default store does this with one guarded `incrementOne`. `createMemoryDbscStore()` is there for tests and single-instance development.
 
-With `onEvent` set, `find` can run inside a Better Auth transaction. The session delete hook calls it to know whether to report `released`, and since Better Auth 1.7.8, `/change-password` and password resets that revoke sessions delete them in a transaction. The default store reads through that transaction. A store that reads through Better Auth's adapter has to do the same: get the adapter from `getCurrentAdapter(context.adapter)`, exported by `better-auth`, on each call. Inside a transaction it returns the transaction's adapter, and outside one it returns `context.adapter`. Reading through `context.adapter` inside the transaction waits for a connection the transaction holds: forever on SQLite, and on a connection pool whenever every connection is taken. `delete` runs after the transaction commits, and a store on its own connection, such as Redis, isn't affected.
+With `onEvent` set, `find` can run inside a Better Auth transaction. The session delete hook calls it to know whether to report `released`, and since Better Auth 1.7.8, `/change-password` and password resets that revoke sessions delete them in a transaction. The default store, and any store built on `createAdapterDbscStore`, reads through that transaction. Any other store that reads through Better Auth's adapter has to do the same: get the adapter from `getCurrentAdapter(context.adapter)`, exported by `better-auth`, on each call. Inside a transaction it returns the transaction's adapter, and outside one it returns `context.adapter`. Reading through `context.adapter` inside the transaction waits for a connection the transaction holds: forever on SQLite, and on a connection pool whenever every connection is taken. `delete` runs after the transaction commits, and a store on its own connection, such as Redis, isn't affected.
 
 If sessions live only in `secondaryStorage`, the default store refuses to start, because its rows reference `session.id`. Set `session.storeSessionInDatabase: true` or pass a `store`.
 
@@ -435,12 +435,32 @@ Without `database`, the default store refuses to start too. Better Auth then kee
 With a custom `store`, `dbsc()` declares no `dbscSession` table, so migrations don't create one and nothing references `session`. A table an earlier migration created stays, because Better Auth's migrate never drops one. A store that keeps using that table, such as one built on `createAdapterDbscStore`, has to declare it, because Better Auth's adapter only reads models a plugin declares. Without that, every request that carries a session fails with `Model "dbscSession" not found in schema`:
 
 ```ts
-import { dbsc, dbscSchema } from "@assistant-ui/better-auth-dbsc";
+import { createAdapterDbscStore, dbsc, dbscSchema } from "@assistant-ui/better-auth-dbsc";
 
-plugins: [dbsc({ store }), { id: "dbsc-session-table", schema: structuredClone(dbscSchema) }],
+plugins: [
+  dbsc({ store: (ctx) => createAdapterDbscStore(ctx.adapter) }),
+  { id: "dbsc-session-table", schema: structuredClone(dbscSchema) },
+],
 ```
 
 Pass a copy, not `dbscSchema` itself: Better Auth 1.7.0 writes into the schema a plugin gives it, such as the resolved name of a renamed `session` model, and every other user of `dbscSchema` in the process would see the change.
+
+If sessions live only in `secondaryStorage`, Better Auth creates no `session` table, so declare `sessionId` without its reference to `session.id`. With it, the table references one that doesn't exist: on SQLite, every registration fails with `no such table: main.session`, and the session stays unbound:
+
+```ts
+const table = structuredClone(dbscSchema).dbscSession;
+const { references: _, ...sessionId } = table.fields.sessionId;
+
+plugins: [
+  dbsc({ store: (ctx) => createAdapterDbscStore(ctx.adapter) }),
+  {
+    id: "dbsc-session-table",
+    schema: { dbscSession: { ...table, fields: { ...table.fields, sessionId } } },
+  },
+],
+```
+
+Nothing then deletes a row when its session ends, sign-out included, because Better Auth runs no session delete hooks there. Prune the rows, as described above.
 
 To rename that table or its fields, rename them where it's declared. `dbsc()` refuses `schema` next to `store`, because it declares no table to rename. On 0.3.0 it declared the renamed table for any store, so an app that passed both keeps its table, and the bindings in it, this way:
 
@@ -463,6 +483,8 @@ plugins: [
 ```
 
 Without `database`, such a store has the default store's problem: Better Auth keeps the declared table in the memory of each process. So `dbsc()` with a custom `store` refuses to start without `database` when any plugin declares the `dbscSession` model, renamed or not. Set `database`, or keep bindings in a store with its own backend, such as Redis, and stop declaring the table.
+
+That check only looks for the `dbscSession` key. Without `database`, two other kinds of store also keep bindings in the memory of one process, so a copy of a session cookie bound on one instance works on another: a store that reads through Better Auth's adapter under any other model name, such as a table declared as `dbscBinding`, and `createMemoryDbscStore()`. `dbsc()` starts with either, so without `database`, use a store with its own backend.
 
 ## Client
 

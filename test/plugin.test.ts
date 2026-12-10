@@ -3100,6 +3100,45 @@ describe("store", () => {
     ).toBe(1);
   });
 
+  it("binds and refreshes on the README's recipe for a store that keeps the table", async () => {
+    const { auth } = await createTestAuth(
+      { store: (ctx) => createAdapterDbscStore(ctx.adapter) },
+      { plugins: [{ id: "dbsc-session-table", schema: structuredClone(dbscSchema) }] },
+    );
+    const { browser, device, register } = await signUpAndBind(auth);
+    expect(register.status).toBe(200);
+    expect(await browser.status()).toBe("bound");
+    browser.cookies.delete(BOUND_COOKIE);
+    expect(await browser.getSession()).toBeNull();
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    expect(await browser.getSession()).not.toBeNull();
+  });
+
+  // Better Auth creates no `session` table when sessions live only in `secondaryStorage`, so a
+  // declared table that references it fails every registration with `no such table`. The
+  // README's declaration drops the reference there.
+  it("binds on a declared table without the session reference when sessions live only in secondary storage", async () => {
+    const table = structuredClone(dbscSchema).dbscSession;
+    const { references: _, ...sessionId } = table.fields.sessionId;
+    const { auth, database } = await createTestAuth(
+      { store: (ctx) => createAdapterDbscStore(ctx.adapter) },
+      {
+        secondaryStorage: memorySecondaryStorage(),
+        plugins: [
+          {
+            id: "dbsc-session-table",
+            schema: { dbscSession: { ...table, fields: { ...table.fields, sessionId } } },
+          },
+        ],
+      },
+    );
+    expect(tableNames(database)).not.toContain("session");
+    const { browser, device, register } = await signUpAndBind(auth);
+    expect(register.status).toBe(200);
+    expect(await browser.status()).toBe("bound");
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+  });
+
   it("declares the dbscSession table, renamed by `schema`, for the default store", async () => {
     expect(dbsc().schema).toEqual(dbscSchema);
     // Its own copy: Better Auth 1.7.0 writes into the schema a plugin gives it.
@@ -3196,7 +3235,7 @@ describe("store", () => {
     await expect(
       sharingSessions(shared, dbsc()).$context,
     ).rejects.toThrowErrorMatchingInlineSnapshot(
-      `[BetterAuthError: dbsc() keeps bindings in a \`dbscSession\` table through Better Auth's adapter, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A session bound on one instance would count as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or pass a \`store\` that every instance shares.]`,
+      `[BetterAuthError: dbsc() keeps bindings in a \`dbscSession\` table through Better Auth's adapter, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A session bound on one instance would count as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or pass a \`store\` with its own backend that every instance shares, such as Redis. A store on Better Auth's adapter, such as one built on \`createAdapterDbscStore\`, and \`createMemoryDbscStore()\` keep bindings in the memory of each process too.]`,
     );
     // Ahead of the `storeSessionInDatabase` refusal, whose advice doesn't help without a database.
     await expect(sharingSessions(shared, dbsc(), { session: {} }).$context).rejects.toThrow(
@@ -4136,6 +4175,41 @@ describe("onEvent", () => {
           event: { type: "released", sessionId: bound!.session.id, userId: bound!.user.id },
           inTransaction: false,
         },
+      ]);
+    },
+  );
+
+  // A custom store that keeps the table, as the README's recipe builds it. Its `find` runs in
+  // the delete hook inside the same transaction. Read through `ctx.adapter`, it would wait for
+  // the connection the transaction holds, and this request and every later one would hang.
+  it.each(Object.entries(transactionalDeletes))(
+    "answers %s and later requests on a store built on createAdapterDbscStore",
+    async (_, { options, run }) => {
+      const inbox: string[] = [];
+      const events: DbscEvent[] = [];
+      const extra = options(inbox);
+      const { auth } = await createTestAuth(
+        {
+          onEvent: (event) => void events.push(event),
+          store: (ctx) => createAdapterDbscStore(ctx.adapter),
+        },
+        {
+          ...extra,
+          plugins: [
+            ...(extra.plugins ?? []),
+            { id: "dbsc-session-table", schema: structuredClone(dbscSchema) },
+          ],
+        },
+      );
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      const { browser: owner } = await signUpAndBind(auth, { email });
+      const bound = await owner.getSession();
+
+      const response = await settled(run({ owner, guest: new Browser(auth), email, inbox }));
+      expect(response.status).toBe(200);
+      expect((await settled(new Browser(auth).signUp())).status).toBe(200);
+      expect(events.filter(({ type }) => type === "released")).toEqual([
+        { type: "released", sessionId: bound!.session.id, userId: bound!.user.id },
       ]);
     },
   );

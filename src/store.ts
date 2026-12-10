@@ -1,3 +1,4 @@
+import { getCurrentAdapter, type DBTransactionAdapter } from "better-auth";
 import type { DbscPublicKey } from "./core/proof.ts";
 
 /** A session bound to a device key. */
@@ -95,7 +96,7 @@ export interface DbscStoreAdapter {
   delete(data: { model: string; where: { field: string; value: unknown }[] }): Promise<void>;
   incrementOne<T>(data: {
     model: string;
-    where: { field: string; value: unknown; operator?: "lt" | "eq" }[];
+    where: { field: string; value: unknown; operator?: string }[];
     increment: Record<string, number>;
     set?: Record<string, unknown>;
   }): Promise<T | null>;
@@ -104,11 +105,22 @@ export interface DbscStoreAdapter {
 /**
  * The default store: one `dbscSession` row per bound session, deleted with its session.
  * `spend` is a guarded `incrementOne`, so a proof is spent once across every instance.
+ *
+ * Pass Better Auth's adapter, `context.adapter`. Each call reads through
+ * `getCurrentAdapter(adapter)`, the adapter Better Auth is running on: an open transaction's,
+ * or the one `auth.handler` serves the request with. Any other adapter passed here is used
+ * only outside both.
  */
 export function createAdapterDbscStore(adapter: DbscStoreAdapter): DbscStore {
+  // Inside a Better Auth transaction, such as the one `/change-password` deletes sessions in,
+  // `adapter` itself would wait for the connection the transaction holds: forever on SQLite.
+  // `getCurrentAdapter` takes Better Auth's whole adapter, of which this is the slice used here.
+  const fallback = adapter as unknown as DBTransactionAdapter;
+  const current = (): Promise<DbscStoreAdapter> => getCurrentAdapter(fallback);
   return {
     async find(sessionId) {
-      const row = await adapter.findOne<DbscRow>({
+      const db = await current();
+      const row = await db.findOne<DbscRow>({
         model: DBSC_MODEL,
         where: [{ field: "sessionId", value: sessionId }],
       });
@@ -125,8 +137,9 @@ export function createAdapterDbscStore(adapter: DbscStoreAdapter): DbscStore {
       // Nothing spent yet: earlier than any challenge, so `spend` accepts the first one.
       // Not the epoch, which MySQL's `timestamp` refuses: its range starts a second later.
       const nothingSpent = new Date("2000-01-01T00:00:00.000Z");
+      const db = await current();
       try {
-        await adapter.create({
+        await db.create({
           model: DBSC_MODEL,
           data: {
             sessionId: binding.sessionId,
@@ -143,7 +156,7 @@ export function createAdapterDbscStore(adapter: DbscStoreAdapter): DbscStore {
       } catch (error) {
         // A unique violation on `sessionId` means another registration won. Anything
         // else is a real failure and is rethrown.
-        const existing = await adapter.findOne<DbscRow>({
+        const existing = await db.findOne<DbscRow>({
           model: DBSC_MODEL,
           where: [{ field: "sessionId", value: binding.sessionId }],
         });
@@ -155,7 +168,8 @@ export function createAdapterDbscStore(adapter: DbscStoreAdapter): DbscStore {
     async spend(sessionId, kind, issuedAtMs) {
       const field = kind === "refresh" ? "lastRefreshAt" : "lastFreshProofAt";
       const issuedAt = new Date(issuedAtMs);
-      const row = await adapter.incrementOne({
+      const db = await current();
+      const row = await db.incrementOne({
         model: DBSC_MODEL,
         where: [
           { field: "sessionId", value: sessionId },
@@ -169,7 +183,8 @@ export function createAdapterDbscStore(adapter: DbscStoreAdapter): DbscStore {
 
     async delete(sessionId) {
       // The foreign key usually removed the row with its session already.
-      await adapter.delete({
+      const db = await current();
+      await db.delete({
         model: DBSC_MODEL,
         where: [{ field: "sessionId", value: sessionId }],
       });

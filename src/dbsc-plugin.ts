@@ -1091,7 +1091,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             "there is no `database`, so Better Auth keeps that table in the memory of each " +
             "process. A session bound on one instance would count as unbound on every other, and " +
             "on this one after a restart, so a copy of its session cookie would work there " +
-            "without the bound cookie. Set `database`, or pass a `store` that every instance shares.",
+            "without the bound cookie. Set `database`, or pass a `store` with its own backend that " +
+            "every instance shares, such as Redis. A store on Better Auth's adapter, such as one " +
+            "built on `createAdapterDbscStore`, and `createMemoryDbscStore()` keep bindings in the " +
+            "memory of each process too.",
         );
       }
       // The same holds for a custom store that reads a `dbscSession` table through Better Auth's
