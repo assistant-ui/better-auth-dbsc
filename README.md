@@ -120,6 +120,8 @@ export const auth = betterAuth({
 
 `enforce(ctx)` runs the check of `dbsc()`'s hook on the request in hand. It drops the same cookies and throws the same `401 DBSC_CREDENTIAL_REQUIRED` for a bearer request, so let that error propagate. It does nothing where the hook does nothing: while `enabled` is off and on `enforcement.exclude` paths. With `enforcement.enabled: false` it does nothing either, and `dbsc()`'s hook reports what it finds, once. `dbsc()`'s own hook still runs later. It finds the request already checked, so nothing is dropped or reported twice, and it applies `freshProof`.
 
+A session read before the check also queues that session's cookies for the response: the session cookie and, with `session.cookieCache`, the cookie cache. When the check drops the session, `dbsc()` removes them from the response too. The hook that read it has still run, so put `dbsc()` first in `plugins`, and call `enforce(ctx)` first in your own `hooks.before`.
+
 ## Schema
 
 One table, one row per bound session, deleted with its session:
