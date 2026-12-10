@@ -1062,7 +1062,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     path !== DBSC_REFRESH_PATH &&
     !isExcluded(path, config.enforcement.exclude);
 
-  return {
+  const plugin = {
     id: "dbsc",
     version: packageJson.version,
     // Only the default store keeps bindings in `dbscSession`. A custom store gets no table,
@@ -1126,15 +1126,32 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             "your own `store` to dbsc().",
         );
       }
-      // Better Auth runs plugin hooks in the order of `plugins`. anonymous()'s before hook keeps
-      // the session it read for a later request, so it has to read the request after the check.
+      // Better Auth runs plugin hooks in the order of `plugins`. These plugins' before hooks read
+      // the session and act on what they read, so they have to read the request after the check.
+      const readers: Record<string, string> = {
+        anonymous:
+          "anonymous()'s hook reads the session before dbsc() checks the bound cookie and keeps " +
+          "what it read for a later request",
+        username:
+          "username()'s hook on `/update-user` reads the session before dbsc() checks the bound " +
+          "cookie and acts on what it read",
+      };
+      // The check runs in this instance's hook, so what counts is the plugins listed before this
+      // instance. A copy of the object dbsc() returned can't be found, so every plugin counts.
       const plugins = ctx.options.plugins ?? [];
-      const anonymousAt = plugins.findIndex((plugin) => plugin.id === "anonymous");
-      if (anonymousAt !== -1 && anonymousAt < plugins.findIndex((plugin) => plugin.id === "dbsc")) {
+      const at = plugins.indexOf(plugin);
+      const ahead = (at === -1 ? plugins : plugins.slice(0, at)).filter(
+        (other) => Object.hasOwn(readers, other.id) && (other.hooks?.before?.length ?? 0) > 0,
+      );
+      if (ahead.length > 0) {
         throw new BetterAuthError(
-          "List dbsc() before anonymous() in `plugins`: anonymous()'s hook reads the session " +
-            "before dbsc() checks the bound cookie and keeps what it read for a later request, " +
-            "so a copied session cookie could get past the check.",
+          [...new Set(ahead.map((other) => other.id))]
+            .map(
+              (id) =>
+                `List dbsc() before ${id}() in \`plugins\`: ${readers[id]}, so a copied ` +
+                "session cookie could get past the check.",
+            )
+            .join(" "),
         );
       }
       // The browser sends registration and refresh itself, with the session cookie and
@@ -1745,6 +1762,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       await gate(ctx);
     },
   } satisfies BetterAuthPlugin & { enforce(ctx: HookContext): Promise<void> };
+  return plugin;
 };
 
 function ids(session: Session) {
