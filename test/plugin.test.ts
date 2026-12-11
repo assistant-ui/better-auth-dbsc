@@ -2411,6 +2411,21 @@ const readsSessionPlugin = {
   hooks: { before: [{ matcher: () => true, handler: readsSession }] },
 } satisfies BetterAuthPlugin;
 
+/** The session cookie, cookie cache, and account cookie names a response sets, chunks included. */
+const sessionCookiesSet = (response: Response) =>
+  response.headers
+    .getSetCookie()
+    .map((line) => line.slice(0, line.indexOf("=")))
+    .filter((name) =>
+      /^better-auth\.(session_token|session_data|account_data)(\.\d+)?$/.test(name),
+    );
+
+/** Session cookie options under which every session read queues cookies for the response. */
+const queuesSessionCookies = (strategy: "compact" | "jwt" | "jwe" = "compact") => ({
+  // `updateAge: 0` renews the session, and so sets the session cookie again, on every read.
+  session: { cookieCache: { enabled: true, strategy }, updateAge: 0 },
+});
+
 // Better Auth caches the first session read in a request on `ctx.context.session`, and
 // `sessionMiddleware` answers from that cache. It runs `hooks.before` first, then plugin
 // hooks in array order, and applies the request changes a hook returns only after all of
@@ -2554,6 +2569,105 @@ for (const [where, withReader] of readers) {
       expect((await auth.api.listSessions({ headers, asResponse: true })).status).toBe(401);
       expect((await browser.fetch("/list-sessions")).status).toBe(401);
     });
+
+    it.each(["compact", "jwt", "jwe"] as const)(
+      "does not send session cookies an earlier hook queued for a session the check drops, with the %s cookie cache",
+      async (strategy) => {
+        const { auth } = await withReader({}, queuesSessionCookies(strategy));
+        const { browser: owner } = await signUpAndBind(auth);
+        const cookie = `${SESSION_COOKIE}=${owner.cookies.get(SESSION_COOKIE)}`;
+
+        const listed = await new Browser(auth).fetch("/list-sessions", { headers: { cookie } });
+        expect(listed.status).toBe(401);
+        expect(sessionCookiesSet(listed)).toEqual([]);
+        const read = await new Browser(auth).fetch("/get-session", { headers: { cookie } });
+        expect(await read.json()).toBeNull();
+        expect(sessionCookiesSet(read)).toEqual([]);
+        const headers = new Headers({ cookie });
+        const api = await auth.api.listSessions({ headers, asResponse: true });
+        expect(api.status).toBe(401);
+        expect(sessionCookiesSet(api)).toEqual([]);
+      },
+    );
+
+    it("does not send a chunked cookie cache or account cookie an earlier hook queued for a session the check drops", async () => {
+      // Values this long are split into numbered cookies.
+      const idp = genericOAuth({
+        config: [
+          {
+            providerId: "idp",
+            clientId: "client",
+            clientSecret: "secret",
+            authorizationUrl: "https://idp.example.com/authorize",
+            tokenUrl: "https://idp.example.com/token",
+            getToken: async () => ({ accessToken: "a".repeat(6000) }),
+            getUserInfo: async () => ({
+              id: "idp-user",
+              email: "oauth@example.com",
+              emailVerified: true,
+              name: "n".repeat(6000),
+            }),
+          },
+        ],
+      });
+      const { auth } = await withReader(
+        {},
+        { ...queuesSessionCookies(), account: { storeAccountCookie: true }, plugins: [idp] },
+      );
+      const owner = new Browser(auth);
+      const started = await owner.post("/sign-in/social", { provider: "idp", callbackURL: "/" });
+      const state = new URL((await started.json()).url).searchParams.get("state");
+      const callback = await owner.fetch(`/callback/idp?code=idp-code&state=${state}`);
+      const challenge = challengeFrom(callback.headers.get("secure-session-registration"));
+      const device = await Device.create();
+      expect((await owner.register(await device.registrationProof(challenge))).status).toBe(200);
+      expect(owner.cookies.has("better-auth.session_data.0")).toBe(true);
+      expect(owner.cookies.has("better-auth.account_data.0")).toBe(true);
+
+      const other = new Browser(auth);
+      for (const [name, value] of owner.cookies) {
+        if (name === SESSION_COOKIE || name.startsWith("better-auth.account_data"))
+          other.cookies.set(name, value);
+      }
+      const listed = await other.fetch("/list-sessions");
+      expect(listed.status).toBe(401);
+      expect(sessionCookiesSet(listed)).toEqual([]);
+    });
+
+    it("sends no session cookies with the 401 for a bound session carried by a bearer token", async () => {
+      const { auth } = await withReader({}, { ...queuesSessionCookies(), plugins: [bearer()] });
+      const { browser: owner } = await signUpAndBind(auth);
+      const other = new Browser(auth);
+      other.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+      const headers = { authorization: `Bearer ${tokenOf(owner)}` };
+      const refused = await other.fetch("/list-sessions", { headers });
+      expect(refused.status).toBe(401);
+      expect(sessionCookiesSet(refused)).toEqual([]);
+    });
+
+    it("keeps sending the session cookies a read queues for the bound browser", async () => {
+      // The session cookies a bound browser's `/list-sessions` gets. Without the cookie
+      // cache, the read goes to the database and renews the session.
+      const listSessions = async (pluginOptions: DbscOptions) => {
+        const { auth } = await withReader(pluginOptions, queuesSessionCookies());
+        const { browser } = await signUpAndBind(auth);
+        browser.cookies.delete("better-auth.session_data");
+        const listed = await browser.fetch("/list-sessions");
+        expect(listed.status).toBe(200);
+        return { browser, set: sessionCookiesSet(listed) };
+      };
+      // What Better Auth itself queues, with the check only observing. Better Auth 1.7.0
+      // queues nothing for a read in a hook; later versions set both cookies again.
+      const queued = (await listSessions({ enforcement: { enabled: false } })).set;
+
+      const { browser, set } = await listSessions({});
+      expect(set).toEqual(queued);
+      expect(browser.cookies.has("better-auth.session_data")).toBe(
+        queued.includes("better-auth.session_data"),
+      );
+      expect((await browser.fetch("/list-sessions")).status).toBe(200);
+    });
   });
 }
 
@@ -2599,6 +2713,28 @@ describe("enforce", () => {
     seen.length = 0;
     expect((await owner.fetch("/list-sessions")).status).toBe(200);
     expect(seen).toEqual([ownerSession.session.id]);
+  });
+
+  it("does not send session cookies hooks.before queued before it called enforce", async () => {
+    const { auth } = await createTestAuth({}, (plugin) => ({
+      ...queuesSessionCookies(),
+      hooks: {
+        before: createAuthMiddleware(async (ctx) => {
+          await getSessionFromCtx(ctx);
+          await plugin.enforce(ctx);
+        }),
+      },
+    }));
+    const { browser: owner } = await signUpAndBind(auth);
+    const other = new Browser(auth);
+    other.cookies.set(SESSION_COOKIE, owner.cookies.get(SESSION_COOKIE)!);
+
+    const listed = await other.fetch("/list-sessions");
+    expect(listed.status).toBe(401);
+    expect(sessionCookiesSet(listed)).toEqual([]);
+    const read = await other.fetch("/get-session");
+    expect(await read.json()).toBeNull();
+    expect(sessionCookiesSet(read)).toEqual([]);
   });
 
   it("refuses a bound session sent as a bearer token before hooks.before goes on", async () => {

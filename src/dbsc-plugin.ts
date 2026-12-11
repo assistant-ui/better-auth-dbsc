@@ -739,7 +739,8 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
    * - Without one, every cookie naming an unproven bound session is dropped.
    * - A session already read in this request, which Better Auth caches on
    *   `ctx.context.session` and answers later reads from, gets the same check. One that
-   *   fails is cleared, so the endpoint reads the gated request again.
+   *   fails is cleared, so the endpoint reads the gated request again, and so are the
+   *   session cookies that read queued for the response.
    *
    * Drops apply to `ctx.headers` at once, because Better Auth applies the changes a hook
    * returns only after every before hook has run, and the hooks in between read the request
@@ -811,6 +812,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
         (state.kind === "none" && cached === endpointToken)
       ) {
         ctx.context.session = null;
+        withoutQueuedSessionCookies(ctx);
       } else if (state.kind === "none") {
         outside = ctx.context.session.session;
       } else {
@@ -1867,6 +1869,32 @@ function withoutCookies(headers: Headers | undefined, names: Set<string>): Heade
     .filter((pair) => pair && !names.has(pair.slice(0, Math.max(0, pair.indexOf("="))).trim()));
   copy.set("cookie", kept.join("; "));
   return copy;
+}
+
+/**
+ * Removes the `Set-Cookie` lines queued so far for the session cookie, the cookie cache
+ * and the account cookie, chunks included. A session read through Better Auth's
+ * `getSession` queues them in the hook that reads it, and Better Auth merges each before
+ * hook's headers into the response once the hook returns. So both are cleaned: the calling
+ * hook's own, where `enforce` runs, and the ones merged from the hooks before it.
+ */
+function withoutQueuedSessionCookies(ctx: HookContext) {
+  const { sessionToken, sessionData, accountData } = ctx.context.authCookies;
+  const isSessionCookie = (name: string) =>
+    name === sessionToken.name ||
+    [sessionData.name, accountData.name].some(
+      (base) =>
+        name === base || (name.startsWith(`${base}.`) && /^\d+$/.test(name.slice(base.length + 1))),
+    );
+  for (const headers of new Set([ctx.responseHeaders, ctx.context.responseHeaders])) {
+    const lines = headers?.getSetCookie() ?? [];
+    const kept = lines.filter(
+      (line) => !isSessionCookie(line.slice(0, Math.max(0, line.indexOf("="))).trim()),
+    );
+    if (!headers || kept.length === lines.length) continue;
+    headers.delete("set-cookie");
+    for (const line of kept) headers.append("set-cookie", line);
+  }
 }
 
 /**
