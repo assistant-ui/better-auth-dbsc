@@ -32,6 +32,7 @@ import {
   openAPI,
   POPUP_MARKER_COOKIE,
   twoFactor,
+  username,
 } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
@@ -1369,6 +1370,49 @@ describe("which sessions are offered DBSC", () => {
       plugins: [multiSession(), dbsc(), anonymous()],
     });
     await expect(withOthers.$context).resolves.toBeDefined();
+  });
+
+  // `username()`'s before hook on `/update-user` reads the session and acts on what it read,
+  // so it has to run after the check too.
+  it("refuses to start when username() is listed before dbsc()", async () => {
+    const first = await createTestAuth({}, { plugins: [username()] }, { dbscLast: true });
+    await expect(first.auth.$context).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: List dbsc() before username() in \`plugins\`: username()'s hook on \`/update-user\` reads the session before dbsc() checks the bound cookie and acts on what it read, so a copied session cookie could get past the check.]`,
+    );
+    const between = await createTestAuth(
+      {},
+      { plugins: [username(), multiSession()] },
+      { dbscLast: true },
+    );
+    await expect(between.auth.$context).rejects.toThrow(/List dbsc\(\) before username\(\)/);
+  });
+
+  it("starts with dbsc() listed before username()", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [username()] });
+    await expect(auth.$context).resolves.toBeDefined();
+  });
+
+  /** Starts Better Auth with exactly these `plugins`. */
+  const startWith = (plugins: BetterAuthPlugin[]) =>
+    betterAuth({
+      baseURL: ORIGIN,
+      secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+      database: new DatabaseSync(":memory:"),
+      logger: { disabled: true },
+      plugins,
+    }).$context;
+
+  // Each dbsc() runs its check in its own hook, so each looks at the plugins listed before it.
+  it("refuses to start when anonymous() is listed before the dbsc() that checks", async () => {
+    await expect(startWith([dbsc({ enabled: false }), anonymous(), dbsc()])).rejects.toThrow(
+      /List dbsc\(\) before anonymous\(\)/,
+    );
+  });
+
+  it("starts with a plugin of the same id that has no before hooks listed first", async () => {
+    await expect(
+      startWith([{ id: "anonymous" }, { id: "username" }, dbsc()]),
+    ).resolves.toBeDefined();
   });
 
   // `twoFactor()` deletes the session of a sign-in that still needs a second factor, in its
