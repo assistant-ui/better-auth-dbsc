@@ -2647,16 +2647,25 @@ for (const [where, withReader] of readers) {
     });
 
     it("keeps sending the session cookies a read queues for the bound browser", async () => {
-      const { auth } = await withReader({}, queuesSessionCookies());
-      const { browser } = await signUpAndBind(auth);
-      // Without the cookie cache, the read goes to the database, renews the session, and
-      // sets both cookies again.
-      browser.cookies.delete("better-auth.session_data");
+      // The session cookies a bound browser's `/list-sessions` gets. Without the cookie
+      // cache, the read goes to the database and renews the session.
+      const listSessions = async (pluginOptions: DbscOptions) => {
+        const { auth } = await withReader(pluginOptions, queuesSessionCookies());
+        const { browser } = await signUpAndBind(auth);
+        browser.cookies.delete("better-auth.session_data");
+        const listed = await browser.fetch("/list-sessions");
+        expect(listed.status).toBe(200);
+        return { browser, set: sessionCookiesSet(listed) };
+      };
+      // What Better Auth itself queues, with the check only observing. Better Auth 1.7.0
+      // queues nothing for a read in a hook; later versions set both cookies again.
+      const queued = (await listSessions({ enforcement: { enabled: false } })).set;
 
-      const listed = await browser.fetch("/list-sessions");
-      expect(listed.status).toBe(200);
-      expect(sessionCookiesSet(listed)).toEqual([SESSION_COOKIE, "better-auth.session_data"]);
-      expect(browser.cookies.has("better-auth.session_data")).toBe(true);
+      const { browser, set } = await listSessions({});
+      expect(set).toEqual(queued);
+      expect(browser.cookies.has("better-auth.session_data")).toBe(
+        queued.includes("better-auth.session_data"),
+      );
       expect((await browser.fetch("/list-sessions")).status).toBe(200);
     });
   });
