@@ -347,8 +347,9 @@ if (state === "challenge") return { code: "DBSC_FRESH_PROOF_REQUIRED" };
 ```ts
 dbsc({
   onEvent(event, ctx) {
-    if (event.type === "proof_rejected") revokeUserSessions(event.userId);
     metrics.increment(`dbsc.${event.type}`);
+    // Anyone can send these, as often as they like, and they name no session.
+    if (event.type === "terminated") return;
     auditLog.write({
       ...event,
       // Your proxy's client-IP header: Better Auth doesn't export the one it uses.
@@ -356,12 +357,16 @@ dbsc({
       userAgent: ctx?.headers?.get("user-agent") ?? null,
       path: ctx?.path ?? null,
     });
+    // A lead, not a verdict: see below.
+    if (event.type === "proof_rejected") securityReview.flag(event.userId);
   },
   shouldRegister: (ctx) => !ctx.context.newSession?.user.email.endsWith("@bots.example.com"),
 });
 ```
 
-`proof_rejected` alone doesn't prove theft. A browser sends one when its own session has ended but a stale copy of the session cookie, naming another bound session, is still in its jar (see [Limits](#limits)). Check the IP address and user agent before signing the user out everywhere.
+`proof_rejected` alone doesn't prove theft. A browser sends one when its own session has ended but a stale copy of the session cookie, naming another bound session, is still in its jar (see [Limits](#limits)). Check the IP address and user agent in the audit log before signing the user out everywhere.
+
+`terminated` carries no session or user id, and anyone can trigger it. A refresh with any `Sec-Secure-Session-Id` and no session cookie reports one every time, however many arrive (see [Limits](#limits)). Count it, but don't write each one to storage.
 
 The second argument is the request that caused the event, so an audit log can record where a theft signal came from. It's `null` only for `released` when Better Auth deletes a session outside a request. It holds the request's cookies, so copy fields from it and never log it whole.
 
@@ -372,11 +377,13 @@ The second argument is the request that caused the event, so an audit log can re
 | `registration_refused` | With a `reason`: `invalid_challenge`, `invalid_proof`, `bound_to_other_key`, or `disabled`. |
 | `refreshed` | A bound cookie was renewed. |
 | `refresh_challenged` | With a `reason`: `missing_proof` (normal), `stale_challenge`, or `replayed`. |
-| `proof_rejected` | A refresh carried a proof the bound key didn't sign. This is the strongest theft signal. The binding is untouched, so revoke the session here if you'd rather sign the owner out. |
+| `proof_rejected` | A refresh answered a live challenge with a proof the bound key's check refused. `reason` is the `DbscError` code. `INVALID_SIGNATURE` means the bound key didn't sign it, the strongest theft signal. `AUDIENCE_MISMATCH` means it did, for an origin that is neither `baseURL`'s nor `scope.origin`, which points to your setup. The binding is untouched. |
 | `credential_missing` | A bound session arrived without its bound cookie, `via` `cookie`, `bearer`, `multi-session` or `admin-session`. Once per session per request, with `enforcement.enabled: false` too. One now and then is normal. A burst `via` `cookie`, `bearer` or `admin-session` points to a copied cookie. `via: "multi-session"` also comes on every request from a browser with several accounts bound through `multiSession()`, so filter alerts by `via`. |
 | `fresh_proof_challenged`, `fresh_proof_answered` | The `freshProof` round trip, with the `action`. |
 | `unbound_refused` | A plain session was refused on a `freshProof` path, with the `policy`. For a session another plugin built, `sessionId` is the id that plugin gave it: `apiKey()` uses the key's id. |
-| `terminated` | The browser was told to end its DBSC session: `disabled`, `no_session`, `not_bound`, or `other_identifier`. |
+| `terminated` | The browser was told to end its DBSC session: `disabled`, `no_session`, `not_bound`, or `other_identifier`. No ids, and anyone can trigger it: see above. |
+
+Register and refresh called through `auth.api` with neither `baseURL` nor `scope.origin` have no origin to check a proof's `aud` against. They throw a `BetterAuthError` that says so, instead of reporting `registration_refused` or `proof_rejected`.
 
 Events carry session ids, user ids, and reason codes, never keys, challenges, or cookies. `onEvent` runs through Better Auth's background task handler when one is configured. If it throws, the error is logged and the response doesn't change.
 

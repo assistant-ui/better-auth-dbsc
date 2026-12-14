@@ -9,7 +9,6 @@ import {
   type DbscScopeRule,
   type DbscSessionConfig,
 } from "./core/config.ts";
-import { DbscError } from "./core/errors.ts";
 import {
   formatChallengeHeader,
   formatRegistrationHeader,
@@ -96,11 +95,12 @@ export type DbscEvent =
       reason: "missing_proof" | "stale_challenge" | "replayed";
     }
   /**
-   * A refresh for a bound session carried a proof the bound key did not sign: the
-   * strongest theft signal. The binding is untouched; revoke the session here if you
-   * would rather sign the owner out than let a thief keep trying. A browser whose own
-   * session ended sends one too while a stale copy of the session cookie, naming another
-   * bound session, is still in its jar.
+   * A refresh for a bound session answered a live challenge with a proof the bound key's
+   * check refused, with the `DbscError` code as `reason`. `INVALID_SIGNATURE`, a proof the
+   * bound key did not sign, is the strongest theft signal. `AUDIENCE_MISMATCH` is the bound
+   * key's proof for another origin, which points to the setup. The binding is untouched. A
+   * browser whose own session ended sends one too while a stale copy of the session cookie,
+   * naming another bound session, is still in its jar, so check before revoking.
    */
   | { type: "proof_rejected"; sessionId: string; userId: string; reason: string }
   /**
@@ -1033,15 +1033,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
 
   /**
    * The origin the DBSC session covers. With neither `scope.origin` nor a `baseURL`, there is
-   * none to check a proof against or to answer with. Register and refresh first read it in
-   * their proof check, so they refuse the proof before writing or answering anything.
+   * none to check a proof against or to answer with. Register and refresh read it before their
+   * proof check, outside it, so that setup throws before a binding is written, an answer is
+   * sent, or an event is reported. Caught there, it would count as a bad proof.
    */
   function appOrigin(ctx: HookContext): string {
     const origin = config.scope.origin ?? endpointOrigin(ctx);
     if (origin) return origin;
-    throw new DbscError(
-      "AUDIENCE_MISMATCH",
-      "The DBSC proof's `aud` can't be checked: this `auth.api` call has no `baseURL`. Set Better Auth's `baseURL`, or dbsc()'s `scope.origin`.",
+    throw new BetterAuthError(
+      "dbsc() checks each DBSC proof's `aud` against the origin of Better Auth's `baseURL`, " +
+        "but this `auth.api` call has none: without `baseURL` or `BETTER_AUTH_URL`, Better Auth " +
+        "reads it from each HTTP request only. Set `baseURL`, or dbsc()'s `scope.origin`.",
     );
   }
 
@@ -1309,12 +1311,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           }
           await limitSession(ctx, DBSC_REGISTER_PATH, found.session, "challenged");
 
+          const expectedOrigin = audienceOrigins(ctx);
           let verified;
           try {
             verified = await verifyRegistrationProof(proof, {
               challenge: jti,
               algorithms: config.algorithms,
-              expectedOrigin: audienceOrigins(ctx),
+              expectedOrigin,
             });
           } catch (error) {
             // The `DbscError` is the cause, so its code reaches logs without leaking to the browser.
@@ -1428,11 +1431,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           }
           /** `null` when the target's bound key signed the proof, else why not. */
           const rejection = async ({ binding }: RefreshTarget) => {
+            const expectedOrigin = audienceOrigins(ctx);
             try {
               await verifyRefreshProof(proof!, {
                 publicKey: binding.publicKey,
                 challenge: jti!,
-                expectedOrigin: audienceOrigins(ctx),
+                expectedOrigin,
               });
               return null;
             } catch (error) {

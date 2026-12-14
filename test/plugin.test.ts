@@ -4,7 +4,12 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { betterAuth, type BetterAuthOptions, type BetterAuthPlugin } from "better-auth";
+import {
+  BetterAuthError,
+  betterAuth,
+  type BetterAuthOptions,
+  type BetterAuthPlugin,
+} from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import {
   APIError,
@@ -684,7 +689,9 @@ describe("without baseURL", () => {
     });
   }
 
-  it("refuses every proof through auth.api, which has no origin to check it against", async () => {
+  // A setup that can't name the audience isn't a bad proof, and reporting `proof_rejected`
+  // would read as theft.
+  it("throws on a proof through auth.api, which has no origin to check it against, and reports nothing", async () => {
     const events: DbscEvent[] = [];
     const { auth } = await createTestAuth(
       { onEvent: (event) => void events.push(event) },
@@ -694,48 +701,46 @@ describe("without baseURL", () => {
     const device = await Device.create();
     const signUp = await browser.signUp();
     const challenge = challengeFrom(signUp.headers.get("secure-session-registration"));
-    // An origin can't be guessed, so a proof without `aud` is refused too.
-    for (const claims of [{}, { aud: undefined }]) {
-      const refusal = await auth.api
-        .registerDbscSession({
-          headers: new Headers({
-            cookie: browser.cookieHeader,
-            "secure-session-response": await device.registrationProof(challenge, claims),
-          }),
-        })
-        .catch((error: unknown) => error);
-      expect(refusal).toMatchObject({ body: { code: "DBSC_INVALID_PROOF" } });
-      expect((refusal as Error).cause).toMatchObject({ code: "AUDIENCE_MISMATCH" });
-    }
+    const register = async (claims: Record<string, unknown>) =>
+      auth.api.registerDbscSession({
+        headers: new Headers({
+          cookie: browser.cookieHeader,
+          "secure-session-response": await device.registrationProof(challenge, claims),
+        }),
+      });
+    await expect(register({})).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: dbsc() checks each DBSC proof's \`aud\` against the origin of Better Auth's \`baseURL\`, but this \`auth.api\` call has none: without \`baseURL\` or \`BETTER_AUTH_URL\`, Better Auth reads it from each HTTP request only. Set \`baseURL\`, or dbsc()'s \`scope.origin\`.]`,
+    );
+    // An origin can't be guessed, so a proof without `aud` throws too.
+    await expect(register({ aud: undefined })).rejects.toThrow(BetterAuthError);
     expect(await browser.status()).toBe("unbound");
 
     // Over HTTP, Better Auth has the origin, so the same challenge registers.
-    const register = await browser.register(await device.registrationProof(challenge));
-    expect(register.status).toBe(200);
+    const bound = await browser.register(await device.registrationProof(challenge));
+    expect(bound.status).toBe(200);
     const proof = await device.refreshProof(
-      challengeFrom(register.headers.get("secure-session-challenge")),
+      challengeFrom(bound.headers.get("secure-session-challenge")),
     );
-    const refresh = await auth.api
-      .refreshDbscSession({
+    await expect(
+      auth.api.refreshDbscSession({
         headers: new Headers({
           cookie: browser.cookieHeader,
           "sec-secure-session-id": '"better-auth"',
           "secure-session-response": proof,
         }),
-      })
-      .catch((error: unknown) => error);
-    expect(refresh).toMatchObject({ statusCode: 403 });
-    expect(
-      events.flatMap((event) => ("reason" in event ? [[event.type, event.reason]] : [])),
-    ).toEqual([
-      ["registration_refused", "invalid_proof"],
-      ["registration_refused", "invalid_proof"],
-      ["proof_rejected", "AUDIENCE_MISMATCH"],
-    ]);
+      }),
+    ).rejects.toThrow(BetterAuthError);
+    // The challenge wasn't spent, so the same proof refreshes over HTTP.
+    expect((await browser.refresh(proof)).status).toBe(200);
+    expect(events.map(({ type }) => type)).toEqual(["registered", "refreshed"]);
   });
 
   it("checks proofs through auth.api against scope.origin alone", async () => {
-    const { auth } = await createTestAuth({ scope: { origin: ORIGIN } }, { baseURL: undefined });
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { scope: { origin: ORIGIN }, onEvent: (event) => void events.push(event) },
+      { baseURL: undefined },
+    );
     const browser = new Browser(auth);
     const device = await Device.create();
     const signUp = await browser.signUp();
@@ -757,18 +762,33 @@ describe("without baseURL", () => {
       refresh_url: "/api/auth/dbsc/refresh",
       scope: { origin: ORIGIN },
     });
-    const refresh = await auth.api.refreshDbscSession({
-      headers: new Headers({
-        cookie: browser.cookieHeader,
-        "sec-secure-session-id": '"better-auth"',
-        "secure-session-response": await device.refreshProof(
-          challengeFrom(bound.headers.get("secure-session-challenge")),
-        ),
-      }),
-      returnHeaders: true,
-    });
-    expect(refresh.response).toMatchObject({ scope: { origin: ORIGIN } });
-    expect(refresh.headers.getSetCookie().join()).toContain(`${BOUND_COOKIE}=`);
+    const refreshChallenge = challengeFrom(bound.headers.get("secure-session-challenge"));
+    const refresh = (aud: string) =>
+      device.refreshProof(refreshChallenge, { aud }).then((proof) =>
+        auth.api.refreshDbscSession({
+          headers: new Headers({
+            cookie: browser.cookieHeader,
+            "sec-secure-session-id": '"better-auth"',
+            "secure-session-response": proof,
+          }),
+          returnHeaders: true,
+        }),
+      );
+    // The bound key signed it, for another origin: still refused and reported.
+    const rejected = await refresh("https://evil.example/api/auth/dbsc/refresh").catch(
+      (error: unknown) => error,
+    );
+    expect(rejected).toMatchObject({ statusCode: 403 });
+
+    const renewed = await refresh(`${ORIGIN}/api/auth/dbsc/refresh`);
+    expect(renewed.response).toMatchObject({ scope: { origin: ORIGIN } });
+    expect(renewed.headers.getSetCookie().join()).toContain(`${BOUND_COOKIE}=`);
+    expect(
+      events.flatMap((event) => ("reason" in event ? [[event.type, event.reason]] : [])),
+    ).toEqual([
+      ["registration_refused", "invalid_proof"],
+      ["proof_rejected", "AUDIENCE_MISMATCH"],
+    ]);
   });
 });
 
