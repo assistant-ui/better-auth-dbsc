@@ -9,7 +9,6 @@ import {
   type DbscScopeRule,
   type DbscSessionConfig,
 } from "./core/config.ts";
-import { DbscError } from "./core/errors.ts";
 import {
   formatChallengeHeader,
   formatRegistrationHeader,
@@ -96,11 +95,12 @@ export type DbscEvent =
       reason: "missing_proof" | "stale_challenge" | "replayed";
     }
   /**
-   * A refresh for a bound session carried a proof the bound key did not sign: the
-   * strongest theft signal. The binding is untouched; revoke the session here if you
-   * would rather sign the owner out than let a thief keep trying. A browser whose own
-   * session ended sends one too while a stale copy of the session cookie, naming another
-   * bound session, is still in its jar.
+   * A refresh for a bound session answered a live challenge with a proof the bound key's
+   * check refused, with the `DbscError` code as `reason`. `INVALID_SIGNATURE`, a proof the
+   * bound key did not sign, is the strongest theft signal. `AUDIENCE_MISMATCH` is the bound
+   * key's proof for another origin, which points to the setup. The binding is untouched. A
+   * browser whose own session ended sends one too while a stale copy of the session cookie,
+   * naming another bound session, is still in its jar, so check before revoking.
    */
   | { type: "proof_rejected"; sessionId: string; userId: string; reason: string }
   /**
@@ -1035,15 +1035,17 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
 
   /**
    * The origin the DBSC session covers. With neither `scope.origin` nor a `baseURL`, there is
-   * none to check a proof against or to answer with. Register and refresh first read it in
-   * their proof check, so they refuse the proof before writing or answering anything.
+   * none to check a proof against or to answer with. Register and refresh read it before their
+   * proof check, outside it, so that setup throws before a binding is written, an answer is
+   * sent, or an event is reported. Caught there, it would count as a bad proof.
    */
   function appOrigin(ctx: HookContext): string {
     const origin = config.scope.origin ?? endpointOrigin(ctx);
     if (origin) return origin;
-    throw new DbscError(
-      "AUDIENCE_MISMATCH",
-      "The DBSC proof's `aud` can't be checked: this `auth.api` call has no `baseURL`. Set Better Auth's `baseURL`, or dbsc()'s `scope.origin`.",
+    throw new BetterAuthError(
+      "dbsc() checks each DBSC proof's `aud` against the origin of Better Auth's `baseURL`, " +
+        "but this `auth.api` call has none: without `baseURL` or `BETTER_AUTH_URL`, Better Auth " +
+        "reads it from each HTTP request only. Set `baseURL`, or dbsc()'s `scope.origin`.",
     );
   }
 
@@ -1064,7 +1066,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
     path !== DBSC_REFRESH_PATH &&
     !isExcluded(path, config.enforcement.exclude);
 
-  return {
+  const plugin = {
     id: "dbsc",
     version: packageJson.version,
     // Only the default store keeps bindings in `dbscSession`. A custom store gets no table,
@@ -1093,7 +1095,10 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             "there is no `database`, so Better Auth keeps that table in the memory of each " +
             "process. A session bound on one instance would count as unbound on every other, and " +
             "on this one after a restart, so a copy of its session cookie would work there " +
-            "without the bound cookie. Set `database`, or pass a `store` that every instance shares.",
+            "without the bound cookie. Set `database`, or pass a `store` with its own backend that " +
+            "every instance shares, such as Redis. A store on Better Auth's adapter, such as one " +
+            "built on `createAdapterDbscStore`, and `createMemoryDbscStore()` keep bindings in the " +
+            "memory of each process too.",
         );
       }
       // The same holds for a custom store that reads a `dbscSession` table through Better Auth's
@@ -1128,15 +1133,32 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
             "your own `store` to dbsc().",
         );
       }
-      // Better Auth runs plugin hooks in the order of `plugins`. anonymous()'s before hook keeps
-      // the session it read for a later request, so it has to read the request after the check.
+      // Better Auth runs plugin hooks in the order of `plugins`. These plugins' before hooks read
+      // the session and act on what they read, so they have to read the request after the check.
+      const readers: Record<string, string> = {
+        anonymous:
+          "anonymous()'s hook reads the session before dbsc() checks the bound cookie and keeps " +
+          "what it read for a later request",
+        username:
+          "username()'s hook on `/update-user` reads the session before dbsc() checks the bound " +
+          "cookie and acts on what it read",
+      };
+      // The check runs in this instance's hook, so what counts is the plugins listed before this
+      // instance. A copy of the object dbsc() returned can't be found, so every plugin counts.
       const plugins = ctx.options.plugins ?? [];
-      const anonymousAt = plugins.findIndex((plugin) => plugin.id === "anonymous");
-      if (anonymousAt !== -1 && anonymousAt < plugins.findIndex((plugin) => plugin.id === "dbsc")) {
+      const at = plugins.indexOf(plugin);
+      const ahead = (at === -1 ? plugins : plugins.slice(0, at)).filter(
+        (other) => Object.hasOwn(readers, other.id) && (other.hooks?.before?.length ?? 0) > 0,
+      );
+      if (ahead.length > 0) {
         throw new BetterAuthError(
-          "List dbsc() before anonymous() in `plugins`: anonymous()'s hook reads the session " +
-            "before dbsc() checks the bound cookie and keeps what it read for a later request, " +
-            "so a copied session cookie could get past the check.",
+          [...new Set(ahead.map((other) => other.id))]
+            .map(
+              (id) =>
+                `List dbsc() before ${id}() in \`plugins\`: ${readers[id]}, so a copied ` +
+                "session cookie could get past the check.",
+            )
+            .join(" "),
         );
       }
       // The browser sends registration and refresh itself, with the session cookie and
@@ -1311,12 +1333,13 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           }
           await limitSession(ctx, DBSC_REGISTER_PATH, found.session, "challenged");
 
+          const expectedOrigin = audienceOrigins(ctx);
           let verified;
           try {
             verified = await verifyRegistrationProof(proof, {
               challenge: jti,
               algorithms: config.algorithms,
-              expectedOrigin: audienceOrigins(ctx),
+              expectedOrigin,
             });
           } catch (error) {
             // The `DbscError` is the cause, so its code reaches logs without leaking to the browser.
@@ -1430,11 +1453,12 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
           }
           /** `null` when the target's bound key signed the proof, else why not. */
           const rejection = async ({ binding }: RefreshTarget) => {
+            const expectedOrigin = audienceOrigins(ctx);
             try {
               await verifyRefreshProof(proof!, {
                 publicKey: binding.publicKey,
                 challenge: jti!,
-                expectedOrigin: audienceOrigins(ctx),
+                expectedOrigin,
               });
               return null;
             } catch (error) {
@@ -1747,6 +1771,7 @@ export const dbsc = <O extends DbscOptions>(options?: O) => {
       await gate(ctx);
     },
   } satisfies BetterAuthPlugin & { enforce(ctx: HookContext): Promise<void> };
+  return plugin;
 };
 
 function ids(session: Session) {

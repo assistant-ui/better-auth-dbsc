@@ -4,7 +4,12 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { betterAuth, type BetterAuthOptions, type BetterAuthPlugin } from "better-auth";
+import {
+  BetterAuthError,
+  betterAuth,
+  type BetterAuthOptions,
+  type BetterAuthPlugin,
+} from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import {
   APIError,
@@ -32,6 +37,7 @@ import {
   openAPI,
   POPUP_MARKER_COOKIE,
   twoFactor,
+  username,
 } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
@@ -684,7 +690,9 @@ describe("without baseURL", () => {
     });
   }
 
-  it("refuses every proof through auth.api, which has no origin to check it against", async () => {
+  // A setup that can't name the audience isn't a bad proof, and reporting `proof_rejected`
+  // would read as theft.
+  it("throws on a proof through auth.api, which has no origin to check it against, and reports nothing", async () => {
     const events: DbscEvent[] = [];
     const { auth } = await createTestAuth(
       { onEvent: (event) => void events.push(event) },
@@ -694,48 +702,46 @@ describe("without baseURL", () => {
     const device = await Device.create();
     const signUp = await browser.signUp();
     const challenge = challengeFrom(signUp.headers.get("secure-session-registration"));
-    // An origin can't be guessed, so a proof without `aud` is refused too.
-    for (const claims of [{}, { aud: undefined }]) {
-      const refusal = await auth.api
-        .registerDbscSession({
-          headers: new Headers({
-            cookie: browser.cookieHeader,
-            "secure-session-response": await device.registrationProof(challenge, claims),
-          }),
-        })
-        .catch((error: unknown) => error);
-      expect(refusal).toMatchObject({ body: { code: "DBSC_INVALID_PROOF" } });
-      expect((refusal as Error).cause).toMatchObject({ code: "AUDIENCE_MISMATCH" });
-    }
+    const register = async (claims: Record<string, unknown>) =>
+      auth.api.registerDbscSession({
+        headers: new Headers({
+          cookie: browser.cookieHeader,
+          "secure-session-response": await device.registrationProof(challenge, claims),
+        }),
+      });
+    await expect(register({})).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: dbsc() checks each DBSC proof's \`aud\` against the origin of Better Auth's \`baseURL\`, but this \`auth.api\` call has none: without \`baseURL\` or \`BETTER_AUTH_URL\`, Better Auth reads it from each HTTP request only. Set \`baseURL\`, or dbsc()'s \`scope.origin\`.]`,
+    );
+    // An origin can't be guessed, so a proof without `aud` throws too.
+    await expect(register({ aud: undefined })).rejects.toThrow(BetterAuthError);
     expect(await browser.status()).toBe("unbound");
 
     // Over HTTP, Better Auth has the origin, so the same challenge registers.
-    const register = await browser.register(await device.registrationProof(challenge));
-    expect(register.status).toBe(200);
+    const bound = await browser.register(await device.registrationProof(challenge));
+    expect(bound.status).toBe(200);
     const proof = await device.refreshProof(
-      challengeFrom(register.headers.get("secure-session-challenge")),
+      challengeFrom(bound.headers.get("secure-session-challenge")),
     );
-    const refresh = await auth.api
-      .refreshDbscSession({
+    await expect(
+      auth.api.refreshDbscSession({
         headers: new Headers({
           cookie: browser.cookieHeader,
           "sec-secure-session-id": '"better-auth"',
           "secure-session-response": proof,
         }),
-      })
-      .catch((error: unknown) => error);
-    expect(refresh).toMatchObject({ statusCode: 403 });
-    expect(
-      events.flatMap((event) => ("reason" in event ? [[event.type, event.reason]] : [])),
-    ).toEqual([
-      ["registration_refused", "invalid_proof"],
-      ["registration_refused", "invalid_proof"],
-      ["proof_rejected", "AUDIENCE_MISMATCH"],
-    ]);
+      }),
+    ).rejects.toThrow(BetterAuthError);
+    // The challenge wasn't spent, so the same proof refreshes over HTTP.
+    expect((await browser.refresh(proof)).status).toBe(200);
+    expect(events.map(({ type }) => type)).toEqual(["registered", "refreshed"]);
   });
 
   it("checks proofs through auth.api against scope.origin alone", async () => {
-    const { auth } = await createTestAuth({ scope: { origin: ORIGIN } }, { baseURL: undefined });
+    const events: DbscEvent[] = [];
+    const { auth } = await createTestAuth(
+      { scope: { origin: ORIGIN }, onEvent: (event) => void events.push(event) },
+      { baseURL: undefined },
+    );
     const browser = new Browser(auth);
     const device = await Device.create();
     const signUp = await browser.signUp();
@@ -757,18 +763,33 @@ describe("without baseURL", () => {
       refresh_url: "/api/auth/dbsc/refresh",
       scope: { origin: ORIGIN },
     });
-    const refresh = await auth.api.refreshDbscSession({
-      headers: new Headers({
-        cookie: browser.cookieHeader,
-        "sec-secure-session-id": '"better-auth"',
-        "secure-session-response": await device.refreshProof(
-          challengeFrom(bound.headers.get("secure-session-challenge")),
-        ),
-      }),
-      returnHeaders: true,
-    });
-    expect(refresh.response).toMatchObject({ scope: { origin: ORIGIN } });
-    expect(refresh.headers.getSetCookie().join()).toContain(`${BOUND_COOKIE}=`);
+    const refreshChallenge = challengeFrom(bound.headers.get("secure-session-challenge"));
+    const refresh = (aud: string) =>
+      device.refreshProof(refreshChallenge, { aud }).then((proof) =>
+        auth.api.refreshDbscSession({
+          headers: new Headers({
+            cookie: browser.cookieHeader,
+            "sec-secure-session-id": '"better-auth"',
+            "secure-session-response": proof,
+          }),
+          returnHeaders: true,
+        }),
+      );
+    // The bound key signed it, for another origin: still refused and reported.
+    const rejected = await refresh("https://evil.example/api/auth/dbsc/refresh").catch(
+      (error: unknown) => error,
+    );
+    expect(rejected).toMatchObject({ statusCode: 403 });
+
+    const renewed = await refresh(`${ORIGIN}/api/auth/dbsc/refresh`);
+    expect(renewed.response).toMatchObject({ scope: { origin: ORIGIN } });
+    expect(renewed.headers.getSetCookie().join()).toContain(`${BOUND_COOKIE}=`);
+    expect(
+      events.flatMap((event) => ("reason" in event ? [[event.type, event.reason]] : [])),
+    ).toEqual([
+      ["registration_refused", "invalid_proof"],
+      ["proof_rejected", "AUDIENCE_MISMATCH"],
+    ]);
   });
 });
 
@@ -1369,6 +1390,49 @@ describe("which sessions are offered DBSC", () => {
       plugins: [multiSession(), dbsc(), anonymous()],
     });
     await expect(withOthers.$context).resolves.toBeDefined();
+  });
+
+  // `username()`'s before hook on `/update-user` reads the session and acts on what it read,
+  // so it has to run after the check too.
+  it("refuses to start when username() is listed before dbsc()", async () => {
+    const first = await createTestAuth({}, { plugins: [username()] }, { dbscLast: true });
+    await expect(first.auth.$context).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[BetterAuthError: List dbsc() before username() in \`plugins\`: username()'s hook on \`/update-user\` reads the session before dbsc() checks the bound cookie and acts on what it read, so a copied session cookie could get past the check.]`,
+    );
+    const between = await createTestAuth(
+      {},
+      { plugins: [username(), multiSession()] },
+      { dbscLast: true },
+    );
+    await expect(between.auth.$context).rejects.toThrow(/List dbsc\(\) before username\(\)/);
+  });
+
+  it("starts with dbsc() listed before username()", async () => {
+    const { auth } = await createTestAuth({}, { plugins: [username()] });
+    await expect(auth.$context).resolves.toBeDefined();
+  });
+
+  /** Starts Better Auth with exactly these `plugins`. */
+  const startWith = (plugins: BetterAuthPlugin[]) =>
+    betterAuth({
+      baseURL: ORIGIN,
+      secret: "test-secret-that-is-long-enough-for-better-auth-0123456789",
+      database: new DatabaseSync(":memory:"),
+      logger: { disabled: true },
+      plugins,
+    }).$context;
+
+  // Each dbsc() runs its check in its own hook, so each looks at the plugins listed before it.
+  it("refuses to start when anonymous() is listed before the dbsc() that checks", async () => {
+    await expect(startWith([dbsc({ enabled: false }), anonymous(), dbsc()])).rejects.toThrow(
+      /List dbsc\(\) before anonymous\(\)/,
+    );
+  });
+
+  it("starts with a plugin of the same id that has no before hooks listed first", async () => {
+    await expect(
+      startWith([{ id: "anonymous" }, { id: "username" }, dbsc()]),
+    ).resolves.toBeDefined();
   });
 
   // `twoFactor()` deletes the session of a sign-in that still needs a second factor, in its
@@ -3236,6 +3300,45 @@ describe("store", () => {
     ).toBe(1);
   });
 
+  it("binds and refreshes on the README's recipe for a store that keeps the table", async () => {
+    const { auth } = await createTestAuth(
+      { store: (ctx) => createAdapterDbscStore(ctx.adapter) },
+      { plugins: [{ id: "dbsc-session-table", schema: structuredClone(dbscSchema) }] },
+    );
+    const { browser, device, register } = await signUpAndBind(auth);
+    expect(register.status).toBe(200);
+    expect(await browser.status()).toBe("bound");
+    browser.cookies.delete(BOUND_COOKIE);
+    expect(await browser.getSession()).toBeNull();
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+    expect(await browser.getSession()).not.toBeNull();
+  });
+
+  // Better Auth creates no `session` table when sessions live only in `secondaryStorage`, so a
+  // declared table that references it fails every registration with `no such table`. The
+  // README's declaration drops the reference there.
+  it("binds on a declared table without the session reference when sessions live only in secondary storage", async () => {
+    const table = structuredClone(dbscSchema).dbscSession;
+    const { references: _, ...sessionId } = table.fields.sessionId;
+    const { auth, database } = await createTestAuth(
+      { store: (ctx) => createAdapterDbscStore(ctx.adapter) },
+      {
+        secondaryStorage: memorySecondaryStorage(),
+        plugins: [
+          {
+            id: "dbsc-session-table",
+            schema: { dbscSession: { ...table, fields: { ...table.fields, sessionId } } },
+          },
+        ],
+      },
+    );
+    expect(tableNames(database)).not.toContain("session");
+    const { browser, device, register } = await signUpAndBind(auth);
+    expect(register.status).toBe(200);
+    expect(await browser.status()).toBe("bound");
+    expect((await refreshLikeChrome(browser, device)).status).toBe(200);
+  });
+
   it("declares the dbscSession table, renamed by `schema`, for the default store", async () => {
     expect(dbsc().schema).toEqual(dbscSchema);
     // Its own copy: Better Auth 1.7.0 writes into the schema a plugin gives it.
@@ -3332,7 +3435,7 @@ describe("store", () => {
     await expect(
       sharingSessions(shared, dbsc()).$context,
     ).rejects.toThrowErrorMatchingInlineSnapshot(
-      `[BetterAuthError: dbsc() keeps bindings in a \`dbscSession\` table through Better Auth's adapter, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A session bound on one instance would count as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or pass a \`store\` that every instance shares.]`,
+      `[BetterAuthError: dbsc() keeps bindings in a \`dbscSession\` table through Better Auth's adapter, but there is no \`database\`, so Better Auth keeps that table in the memory of each process. A session bound on one instance would count as unbound on every other, and on this one after a restart, so a copy of its session cookie would work there without the bound cookie. Set \`database\`, or pass a \`store\` with its own backend that every instance shares, such as Redis. A store on Better Auth's adapter, such as one built on \`createAdapterDbscStore\`, and \`createMemoryDbscStore()\` keep bindings in the memory of each process too.]`,
     );
     // Ahead of the `storeSessionInDatabase` refusal, whose advice doesn't help without a database.
     await expect(sharingSessions(shared, dbsc(), { session: {} }).$context).rejects.toThrow(
@@ -4276,6 +4379,41 @@ describe("onEvent", () => {
     },
   );
 
+  // A custom store that keeps the table, as the README's recipe builds it. Its `find` runs in
+  // the delete hook inside the same transaction. Read through `ctx.adapter`, it would wait for
+  // the connection the transaction holds, and this request and every later one would hang.
+  it.each(Object.entries(transactionalDeletes))(
+    "answers %s and later requests on a store built on createAdapterDbscStore",
+    async (_, { options, run }) => {
+      const inbox: string[] = [];
+      const events: DbscEvent[] = [];
+      const extra = options(inbox);
+      const { auth } = await createTestAuth(
+        {
+          onEvent: (event) => void events.push(event),
+          store: (ctx) => createAdapterDbscStore(ctx.adapter),
+        },
+        {
+          ...extra,
+          plugins: [
+            ...(extra.plugins ?? []),
+            { id: "dbsc-session-table", schema: structuredClone(dbscSchema) },
+          ],
+        },
+      );
+      const email = `user-${crypto.randomUUID()}@example.com`;
+      const { browser: owner } = await signUpAndBind(auth, { email });
+      const bound = await owner.getSession();
+
+      const response = await settled(run({ owner, guest: new Browser(auth), email, inbox }));
+      expect(response.status).toBe(200);
+      expect((await settled(new Browser(auth).signUp())).status).toBe(200);
+      expect(events.filter(({ type }) => type === "released")).toEqual([
+        { type: "released", sessionId: bound!.session.id, userId: bound!.user.id },
+      ]);
+    },
+  );
+
   it("reports nothing when the transaction that deleted a bound session rolls back", async () => {
     const events: DbscEvent[] = [];
     const { auth } = await createTestAuth(
@@ -4699,6 +4837,55 @@ describe("rateLimit", () => {
     },
   );
 
+  // A site that can set cookies for the auth host, such as a sibling subdomain, can plant its
+  // own session cookie with `Path=/api/auth/dbsc/refresh`. Browsers send the cookie with the
+  // longer path first, and only on refresh.
+  it("charges the owner's refresh to a session cookie planted ahead of its own", async () => {
+    const { auth } = await createTestAuth({ rateLimit: { max: 3 } }, limiter("memory"));
+    const owner = await bindFrom(auth);
+    /** A refresh from the owner's browser, with `planted` sent first. */
+    const refreshUnder = (planted: Browser, headers: Record<string, string> = {}) => {
+      const cookie = `${SESSION_COOKIE}=${planted.cookies.get(SESSION_COOKIE)}; ${owner.browser.cookieHeader}`;
+      return owner.browser.fetch("/dbsc/refresh", {
+        method: "POST",
+        headers: { ...NO_PROOF, ...headers, cookie },
+      });
+    };
+
+    // The planter uses up its own session's budget for requests without a challenge.
+    const plain = behind(new Browser(auth), newAddress());
+    await plain.signUp();
+    expect(await repeat(plain, "/dbsc/refresh", NO_PROOF, 4)).toEqual([200, 200, 200, 429]);
+    owner.browser.cookies.delete(BOUND_COOKIE);
+    const refused = await refreshUnder(plain);
+    expect(refused.status).toBe(429);
+    expect(await refused.json()).toMatchObject({ code: "DBSC_RATE_LIMITED" });
+    expect((await owner.browser.refresh()).status).toBe(403);
+    // A refresh over the challenge kept from the last answer counts against the owner's session.
+    const kept = await owner.device.refreshProof(
+      challengeFrom(owner.register.headers.get("secure-session-challenge")),
+    );
+    expect((await refreshUnder(plain, { "secure-session-response": kept })).status).toBe(200);
+
+    // A planted session bound to the planter's key gets the challenge, so the owner's proof
+    // over it counts against the budget for valid challenges, which the planter used up.
+    const bound = await bindFrom(auth);
+    const own = await bound.device.refreshProof(
+      challengeFrom(bound.register.headers.get("secure-session-challenge")),
+    );
+    const proofs = { ...NO_PROOF, "secure-session-response": own };
+    expect(await repeat(bound.browser, "/dbsc/refresh", proofs, 4)).toEqual([200, 403, 403, 429]);
+    owner.browser.cookies.delete(BOUND_COOKIE);
+    const challenged = await refreshUnder(bound.browser);
+    expect(challenged.status).toBe(403);
+    const proof = await owner.device.refreshProof(
+      challengeFrom(challenged.headers.get("secure-session-challenge")),
+    );
+    expect((await refreshUnder(bound.browser, { "secure-session-response": proof })).status).toBe(
+      429,
+    );
+  });
+
   it.each(["memory", "database", "secondary-storage", "custom"] as const)(
     "lets a browser's own flows through, each sending at most one request without a valid challenge (%s)",
     async (storage) => {
@@ -4842,6 +5029,34 @@ describe("rateLimit", () => {
     };
     expect(await statuses("/dbsc/refresh")).toEqual([200, 200, 200]);
     expect(await statuses("/dbsc/register")).toEqual([400, 429, 429]);
+  });
+
+  // Better Auth applies the first `customRules` entry that matches, and dbsc()'s come first.
+  it("limits register and refresh by address only for an exact path in customRules, as Limits says", async () => {
+    /** Statuses of three requests to `path`, each on its own instance, with `customRules`. */
+    const statuses = async (
+      customRules: NonNullable<BetterAuthOptions["rateLimit"]>["customRules"],
+      path: string,
+      method = "POST",
+    ) => {
+      const { auth } = await createTestAuth(
+        {},
+        { rateLimit: { enabled: true, storage: "database", customRules } },
+      );
+      const sent = [];
+      for (let i = 0; i < 3; i++) {
+        const headers = { "sec-secure-session-id": '"better-auth"' };
+        sent.push((await auth.handler(new Request(`${BASE}${path}`, { method, headers }))).status);
+      }
+      return sent;
+    };
+    const wildcard = { "/dbsc/*": { window: 60, max: 1 } };
+    expect(await statuses(wildcard, "/dbsc/get-status", "GET")).toEqual([200, 429, 429]);
+    expect(await statuses(wildcard, "/dbsc/refresh")).toEqual([200, 200, 200]);
+    expect(await statuses(wildcard, "/dbsc/register")).toEqual([400, 400, 400]);
+    // The README's example path.
+    const exact = { "/dbsc/refresh": { window: 60, max: 1 } };
+    expect(await statuses(exact, "/dbsc/refresh")).toEqual([200, 429, 429]);
   });
 });
 
